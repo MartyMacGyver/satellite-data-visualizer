@@ -68,6 +68,14 @@ Sources are listed in `config.ini`. Each has a `format`:
 
 Downloads are cached in `tledata` and aren't requested again for 2 hours. CelesTrak refuses repeat downloads of data that hasn't changed and may block clients that keep trying, so avoid deleting the cache.
 
+## Development
+
+The app saves the last location you enter to `config.ini`. To keep it out of your commits, enable the included Git hook once per clone:
+
+`git config core.hooksPath .githooks`
+
+The hook commits the existing `default_location` and leaves your own copy alone. To change the default on purpose, use `git commit --no-verify`.
+
 ## Credits
 
 This project is a fork of the code provided on Reddit by /u/chknoodle_aggie in the thread https://www.reddit.com/r/Python/comments/3gwzjr/using_pyephem_i_just_plotted_every_tleinfo/

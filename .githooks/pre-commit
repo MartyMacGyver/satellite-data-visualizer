@@ -1,0 +1,43 @@
+#!/bin/sh
+#
+# The app saves the last location entered to config.ini. Keep it out of commits
+# by restoring the committed default_location in the version being committed.
+# The working copy isn't changed.
+#
+# Enable with:                       git config core.hooksPath .githooks
+# To change the default on purpose:  git commit --no-verify
+
+file=config.ini
+key=default_location
+
+get_line() {
+    git show "$1:$file" 2>/dev/null | tr -d '\r' | grep "^$key *="
+}
+
+committed=$(get_line HEAD)
+staged=$(get_line "")
+if [ -z "$committed" ] || [ -z "$staged" ] || [ "$committed" = "$staged" ]; then
+    exit 0
+fi
+
+mode=$(git ls-files -s -- "$file" | cut -d' ' -f1)
+blob=$(git show ":$file" |
+    LINE="$committed" KEY="$key" awk -v BINMODE=3 '
+        BEGIN { start = "^" ENVIRON["KEY"] " *=" }
+        $0 ~ start { print ENVIRON["LINE"] (/\r$/ ? "\r" : ""); next }  # Keep CRLF
+        { print }' |
+    git hash-object -w --stdin) &&
+    git update-index --cacheinfo "$mode,$blob,$file" || {
+    echo "pre-commit: could not reset $key in $file, commit stopped" >&2
+    exit 1
+}
+if [ "$(get_line "")" != "$committed" ]; then
+    echo "pre-commit: could not reset $key in $file, commit stopped" >&2
+    exit 1
+fi
+echo "pre-commit: kept the committed $key in $file" >&2
+
+if git diff --cached --quiet HEAD; then
+    echo "pre-commit: nothing else to commit" >&2
+    exit 1
+fi

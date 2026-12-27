@@ -725,6 +725,7 @@ class SatDataViz(object):
             ax.scatter(theta_plot, radius_plot, marker=marker,
                        picker=1,  # This sets the tolerance for clicking on a point
                        c=colors, edgecolors=self.color_outline, alpha=self.color_alpha,
+                       clip_on=False,  # Don't cut off markers at the horizon
                        )
             self.mark_tracked_sats(
                 ax=ax, tracked_sats=noted_sats, show_labels=labels_check.get_status()[0])
@@ -762,7 +763,7 @@ class SatDataViz(object):
         radii = [math.cos(s['body'].alt) for s in tracked_sats]
         # No picker here: clicks go to the regular markers underneath
         ax.scatter(thetas, radii, marker='*', s=300, zorder=3,
-                   c=self.color_tracked, edgecolors='black')
+                   c=self.color_tracked, edgecolors='black', clip_on=False)
         if not show_labels:
             return
         for satdata, theta, radius in zip(tracked_sats, thetas, radii):

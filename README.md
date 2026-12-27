@@ -49,6 +49,7 @@ Tracking satellites:
     - Without a suggestion selected, Enter adds every match, up to 20
   - Right-click an empty area to clear the list
   - The "Look" column shows where to look: degrees above the horizon and compass direction, e.g., "78.2° NNW"
+  - The "Age" column shows how old the orbit data is, in days or years. Positions get less accurate with age, and can't be computed at all ("n/a") if the data is too old.
 
 Interesting locations (elevations for coordinate pairs are up to the user):
   - 90:00:00.0N,   0:00:00.0W = Geographic North Pole
@@ -89,6 +90,5 @@ Place names are looked up using [Open-Meteo](https://open-meteo.com/) (CC BY 4.0
 
 ## TODO
 
- - Exclude objects that have decayed by this time (https://celestrak.com/satcat/decayed.php)
- - Show TLE epoch in list view (https://space.stackexchange.com/questions/13825/how-to-obtain-utc-of-the-epoch-time-in-a-satellite-tle-two-line-element)
+ - Possibly keep tracked satellite labels from overlapping, if it stays simple in congested spots
  - Add links in list view to https://www.n2yo.com or similar

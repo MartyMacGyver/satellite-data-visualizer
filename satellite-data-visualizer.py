@@ -92,6 +92,15 @@ def friendly_position(alt, az):
     return '{:.1f}\N{DEGREE SIGN} {}'.format(alt, point)
 
 
+def friendly_age(days):
+    ''' Describe an age briefly, e.g., "0.4d", "35d" or "5.5y" '''
+    if abs(days) < 10:
+        return '{:.1f}d'.format(days)
+    if abs(days) < 365:
+        return '{:.0f}d'.format(days)
+    return '{:.1f}y'.format(days / 365.25)
+
+
 def parse_tle(text):
     ''' Parse TLE data (with or without name lines) into a list of satellites '''
     lines = [line.rstrip() for line in text.splitlines() if line.strip()]
@@ -781,10 +790,10 @@ class SatDataViz(object):
             )
 
     def notate_sat_data(self, ax, noted_sats):
-        row = '{:<3.3} {:<25.25} {:<10} {:<9.9} {:<11.11} {:>6} {:>6} {:>6} {:>6}'
+        row = '{:<3.3} {:<25.25} {:<10} {:<9.9} {:<11.11} {:>6} {:>6} {:>6} {:>6} {:>5}'
         notes = ['Tracking list:', '']
         if noted_sats:
-            notes.append(row.format('Src', 'Name', 'Look', 'Number', 'Designator', 'Alt', 'Az', 'RA', 'Dec'))
+            notes.append(row.format('Src', 'Name', 'Look', 'Number', 'Designator', 'Alt', 'Az', 'RA', 'Dec', 'Age'))
         else:
             notes.append('(none)')
         for satdata in noted_sats:
@@ -799,11 +808,12 @@ class SatDataViz(object):
                 position = ['n/a'] * 4
             notes.append(row.format(
                 satdata['source_num'], satdata['name'], look,
-                satdata['number'], satdata['designator'], *position))
+                satdata['number'], satdata['designator'], *position,
+                friendly_age(self.home.date - satdata['body']._epoch)))
         ax.annotate(
             '\n'.join(notes),
             xy=(0.0, 0.0),  # theta, radius
-            xytext=(math.pi / 2.0, 1.25),    # fraction, fraction
+            xytext=(math.pi / 2.0, 1.15),    # fraction, fraction
             horizontalalignment='left',
             verticalalignment='center',
             family='monospace',

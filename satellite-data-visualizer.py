@@ -758,6 +758,8 @@ class SatDataViz(object):
             update_lock.release()
             try:
                 self.plt.pause(self.update_pause_ms / 1000.0)
+                # pause() would otherwise bring the window to the front on every frame
+                self.plt.rcParams['figure.raise_window'] = False
             except Exception as e:  # pylint: disable=broad-except
                 # Ignore this specific tkinter error on close (intrinsic to pyplot)
                 is_close_error = (

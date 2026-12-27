@@ -51,6 +51,7 @@ import ephem
 import geocoder
 import matplotlib as mpl
 import matplotlib.pyplot
+import matplotlib.widgets
 import numpy as np
 from configobj import ConfigObj
 
@@ -62,6 +63,7 @@ DEFAULT_ELEVATION = 0.0
 # and firewalls clients that accumulate too many errors
 CACHE_MAX_AGE_S = 2 * 60 * 60
 DOWNLOAD_TIMEOUT_S = 60
+MAX_SEARCH_MATCHES = 20  # More than this would overflow the tracking list
 
 
 def mkdir_checked(path):
@@ -408,6 +410,17 @@ class SatDataViz(object):
         print("Location: {}".format(self.friendly_location))
         print()
 
+    def find_sats(self, text):
+        ''' Find satellites by exact name, number or designator, else by partial name '''
+        text = text.strip().casefold()
+        if not text:
+            return []
+        number = format_catalog_number(text)
+        exact = [s for s in self.savedsats
+                 if text in (s['name'].casefold(), s['designator'].casefold())
+                 or number == s['number'].casefold()]
+        return exact or [s for s in self.savedsats if text in s['name'].casefold()]
+
     def plot_sats(self):
         warnings.filterwarnings(
             "ignore",
@@ -478,6 +491,34 @@ class SatDataViz(object):
             update_lock.release()
         fig.canvas.mpl_connect('button_press_event', onclick)
 
+        search_ax = fig.add_axes([0.66, 0.93, 0.25, 0.035])
+        search_box = mpl.widgets.TextBox(search_ax, 'Find satellite: ')
+        search_status = search_ax.text(
+            0.0, -0.25, 'Name or catalog number, then Enter',
+            transform=search_ax.transAxes, verticalalignment='top')
+
+        def onsearch(text):
+            ''' Add matching satellites to the tracking list '''
+            # TextBox also submits when focus is lost, but only Enter should search
+            if not search_box.capturekeystrokes or not text.strip():
+                return
+            matches = self.find_sats(text)
+            if not matches:
+                search_status.set_text('No matches')
+                return
+            if len(matches) > MAX_SEARCH_MATCHES:
+                search_status.set_text('{} matches, please be more specific'.format(len(matches)))
+                return
+            with update_lock:
+                added = [s for s in matches if not s['picked']]
+                for satdata in added:
+                    satdata['picked'] = True
+                    picked_sats.append(satdata)
+            search_status.set_text('{} found, {} added'.format(len(matches), len(added)))
+            search_box.cursor_index = 0
+            search_box.set_val('')
+        search_box.on_submit(onsearch)
+
         while True:
             if close_event.is_set():
                 self.plt.close(fig)
@@ -497,6 +538,7 @@ class SatDataViz(object):
             plotted_sats = []
             for satdata in self.savedsats:  # for each satellite in the savedsats list
                 satdata['plot_idx'] = None
+                satdata['has_position'] = False
                 try:
                     satdata['body'].compute(self.home)
                     alt = satdata['body'].alt
@@ -509,6 +551,7 @@ class SatDataViz(object):
                         print("Cannot compute position for {} {} {} - has it deorbited?".format(
                             satdata['name'], satdata['number'], satdata['designator']))
                 else:
+                    satdata['has_position'] = True
                     if math.degrees(alt) > 0.0:
                         satdata['plot_idx'] = plot_idx
                         radius_plot.append(math.cos(satdata['body'].alt))
@@ -526,15 +569,6 @@ class SatDataViz(object):
                 ax = self.plt.subplot(111, polar=True)
                 self.plt.subplots_adjust(left=0.05, right=0.6)
             ax.cla()  # a bit less heavy than self.plt.cla()?
-
-            # ax2 = self.plt.axes([0.1, 0.05, 0.5, 0.075])  #([0.81, 0.05, 0.1, 0.075])
-            # #mpl.widgets.Button(ax2, "aButton")
-
-            # def submit(text):
-            #     print(text)
-
-            # text_box = mpl.widgets.TextBox(ax2, 'textbox', initial="some text")
-            # text_box.on_submit(submit)
 
             marker = mpl.markers.MarkerStyle(marker='o', fillstyle='full')
             # Note: you can't currently pass multiple marker styles in an array
@@ -571,18 +605,23 @@ class SatDataViz(object):
     def notate_sat_data(self, ax, noted_sats):
         notes = ["Tracking list:\n"]
         for satdata in noted_sats:
-            notes.append(
-                '[{:s}] "{:s}" [{:s}/{:s}] (alt={:0.2f} az={:0.2f}) (ra={:0.2f} dec={:0.2f})'.format(
-                    satdata['source_num'],
-                    satdata['name'],
-                    satdata['number'],
-                    satdata['designator'],
+            label = '[{:s}] "{:s}" [{:s}/{:s}]'.format(
+                satdata['source_num'],
+                satdata['name'],
+                satdata['number'],
+                satdata['designator'],
+            )
+            # PyEphem can leave bogus values behind when it can't compute a position
+            if satdata['has_position']:
+                position = '(alt={:0.2f} az={:0.2f}) (ra={:0.2f} dec={:0.2f})'.format(
                     math.degrees(satdata['body'].alt),
                     math.degrees(satdata['body'].az),
                     math.degrees(satdata['body'].ra),
                     math.degrees(satdata['body'].dec),
                 )
-            )
+            else:
+                position = '(position unavailable)'
+            notes.append('{} {}'.format(label, position))
         if len(notes) <= 1:
             notes.append("(none)")
         ax.annotate(

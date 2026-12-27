@@ -49,6 +49,8 @@ Tracking satellites:
   * Satellites below the horizon can be tracked too, and have a negative altitude
   * Suggestions appear as you type: click one, or use the up/down arrows and Enter. Tab completes the name.
   * Without a suggestion selected, Enter adds every match, up to 20
+* Click a row in the tracking list to open that satellite's page in your browser. Choose the site at the bottom right: [N2YO](https://www.n2yo.com), [Heavens-Above](https://www.heavens-above.com) or [Satcat.com](https://www.satcat.com)
+  * Some classified satellites have placeholder numbers (70000 to 99999) because they haven't been identified, so they have no page
 * Right-click an empty area to clear the list
 * The "Look" column shows where to look: degrees above the horizon and compass direction, e.g., "78.2° NNW"
 * The "Age" column shows how old the orbit data is, in days or years. Positions get less accurate with age, and can't be computed at all ("n/a") if the data is too old.
@@ -95,5 +97,6 @@ Place names are looked up using [Open-Meteo](https://open-meteo.com/) (CC BY 4.0
 
 Things for the future:
 
+* Choose which of the configured data sources to show while the app is running
+* Set each data source's color with a color picker
 * Possibly keep tracked satellite labels from overlapping, if it stays simple in congested spots
-* Add links in list view to [N2YO](https://www.n2yo.com) or similar

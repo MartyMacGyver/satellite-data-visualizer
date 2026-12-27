@@ -191,6 +191,7 @@ class SatDataViz(object):
         self.default_location = "San Francisco, CA, USA"
         self.color_outline = "#808080"
         self.color_alpha = 0.75
+        self.color_tracked = "#ffbf00"
         self.user_agent = "Mozilla/5.0"
         self.window_size = [1700, 1000]
         self.update_pause_ms = 20
@@ -217,6 +218,8 @@ class SatDataViz(object):
             self.color_outline, 'color_outline', str)
         self.color_alpha = self._verify_config_item(
             self.color_alpha, 'color_alpha', float)
+        self.color_tracked = self._verify_config_item(
+            self.color_tracked, 'color_tracked', str)
         self.user_agent = self._verify_config_item(
             self.user_agent, 'user_agent', str)
         self.window_size = self._verify_config_item(
@@ -519,6 +522,9 @@ class SatDataViz(object):
             search_box.set_val('')
         search_box.on_submit(onsearch)
 
+        labels_ax = fig.add_axes([0.655, 0.865, 0.12, 0.035], frameon=False)
+        labels_check = mpl.widgets.CheckButtons(labels_ax, ['Show labels'], [True])
+
         while True:
             if close_event.is_set():
                 self.plt.close(fig)
@@ -556,10 +562,7 @@ class SatDataViz(object):
                         satdata['plot_idx'] = plot_idx
                         radius_plot.append(math.cos(satdata['body'].alt))
                         theta_plot.append(satdata['body'].az)
-                        if satdata['picked']:
-                            colors.append("#000000")
-                        else:
-                            colors.append(satdata['color'])
+                        colors.append(satdata['color'])
                         if satdata['picked']:
                             noted_sats.append(satdata)  # Finalized data here
                         plotted_sats.append(satdata)
@@ -576,6 +579,8 @@ class SatDataViz(object):
                        picker=1,  # This sets the tolerance for clicking on a point
                        c=colors, edgecolors=self.color_outline, alpha=self.color_alpha,
                        )
+            self.mark_tracked_sats(
+                ax=ax, tracked_sats=noted_sats, show_labels=labels_check.get_status()[0])
             title_locn = self.friendly_location
             title_date = "{}.{:02d} UTC".format(
                 self.curr_date.strftime('%Y-%m-%d %H:%M:%S'),
@@ -601,6 +606,31 @@ class SatDataViz(object):
                        ):
                     raise e
                 break
+
+    def mark_tracked_sats(self, ax, tracked_sats, show_labels=True):
+        ''' Draw stars over the tracked satellites that are overhead '''
+        if not tracked_sats:
+            return
+        thetas = [float(s['body'].az) for s in tracked_sats]
+        radii = [math.cos(s['body'].alt) for s in tracked_sats]
+        # No picker here: clicks go to the regular markers underneath
+        ax.scatter(thetas, radii, marker='*', s=300, zorder=3,
+                   c=self.color_tracked, edgecolors='black')
+        if not show_labels:
+            return
+        for satdata, theta, radius in zip(tracked_sats, thetas, radii):
+            in_east = theta < math.pi  # Keep labels inside the plot
+            ax.annotate(
+                satdata['name'],
+                xy=(theta, radius),
+                xytext=(-12 if in_east else 12, 0),
+                textcoords='offset points',
+                horizontalalignment='right' if in_east else 'left',
+                verticalalignment='center',
+                fontweight='bold',
+                bbox={'boxstyle': 'round,pad=0.2', 'facecolor': 'white', 'alpha': 0.8, 'edgecolor': 'none'},
+                zorder=4,
+            )
 
     def notate_sat_data(self, ax, noted_sats):
         notes = ["Tracking list:\n"]

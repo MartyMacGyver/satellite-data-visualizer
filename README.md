@@ -43,6 +43,7 @@ Enter a location (in quotes on the command line, or at the prompt):
     - Elevation is automatically looked up for place name entries
 
 Tracking satellites:
+  - Tracked satellites are shown as stars, with labels you can turn off using "Show labels"
   - Click a satellite to add it to the tracking list, or click it again to remove it
   - Or click the "Find satellite" box, type a name (or part of one), catalog number or international designator, and press Enter
     - Satellites below the horizon can be tracked too, and have a negative altitude

@@ -32,10 +32,10 @@
 
 import csv
 import errno
-import getpass
 import heapq
 import http.client
 import io
+import json
 import math
 import os
 import os.path
@@ -43,23 +43,21 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import warnings
 import zipfile
 from datetime import datetime, timedelta, timezone
 from urllib.request import Request, urlopen
 
 import ephem
-import geocoder
 import matplotlib as mpl
 import matplotlib.pyplot
 import matplotlib.widgets
 import numpy as np
 from configobj import ConfigObj
 
-SECRET_API_KEY = ''
-RETRY_DELAY = 0.5
-MAX_RETRIES = 10
-DEFAULT_ELEVATION = 0.0
+GEOCODING_URL = 'https://geocoding-api.open-meteo.com/v1/search'
+GEOCODING_TIMEOUT_S = 15
 # CelesTrak checks for new data every 2 hours, refuses repeat downloads in between,
 # and firewalls clients that accumulate too many errors
 CACHE_MAX_AGE_S = 2 * 60 * 60
@@ -438,8 +436,12 @@ class SatDataViz(object):
         if 2 <= len(coord_parts) <= 3:
             for idx, part in enumerate(coord_parts):
                 try:
-                    if part[-1].upper() in list('SW'):
-                        part = '-' + part
+                    # PyEphem only accepts signed values, not compass directions
+                    direction = part[-1:].upper()
+                    if idx < 2 and direction in ('NS', 'EW')[idx] and direction:
+                        part = part[:-1].strip()
+                        if direction in 'SW':
+                            part = '-' + part
                     if idx == 0:
                         test_ephem.lat = str(part)  # pylint: disable=assigning-non-slot
                     elif idx == 1:
@@ -452,6 +454,51 @@ class SatDataViz(object):
         if len(coord_parts) == 2:
             coord_parts_parsed.append(0.0)  # Default elevation
         return coord_parts_parsed
+
+    def find_place(self, name):
+        ''' Get the full name and coordinates of a place, looking it up only once '''
+        cache_file = os.path.join(self.data_dir, 'places.json')
+        try:
+            with open(cache_file, encoding='utf-8') as f:
+                places = json.load(f)
+        except (OSError, ValueError):
+            places = {}
+        key = ' '.join(name.split()).casefold()
+        if key in places:
+            return places[key]
+
+        print('Looking up "{}"'.format(name))
+        query = urllib.parse.urlencode({'name': name, 'count': 5})
+        try:
+            req = Request(GEOCODING_URL + '?' + query, headers={'User-Agent': self.user_agent})
+            with urlopen(req, timeout=GEOCODING_TIMEOUT_S) as response:
+                results = json.load(response).get('results', [])
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            print("Error: Failed to look up location ({})".format(e))
+            print("You can enter coordinates instead")
+            return None
+        if not results:
+            print('Location not found: "{}" (try a city name, or enter coordinates)'.format(name))
+            return None
+
+        def full_name(result):
+            parts = [result.get(field) for field in ('name', 'admin1', 'country')]
+            return ', '.join(part for part in parts if part)
+
+        best = results[0]
+        place = {
+            'name': full_name(best),
+            'latitude': best['latitude'],
+            'longitude': best['longitude'],
+            'elevation': best.get('elevation') or 0.0,
+        }
+        others = [other for other in dict.fromkeys(map(full_name, results)) if other != place['name']]
+        if others:
+            print('Using "{}". Other matches: {}'.format(place['name'], '; '.join(others)))
+        places[key] = place
+        with open(cache_file, 'w', encoding='utf-8') as f:
+            json.dump(places, f, indent=2)
+        return place
 
     def get_location(self, given_location=None):
         ''' Get user location based on input '''
@@ -481,34 +528,15 @@ class SatDataViz(object):
                 self.friendly_location = "coordinates"
                 break
             else:
-                gloc = geocoder.google(location_keyword, key=SECRET_API_KEY)
-                print(location_keyword, gloc.status)
-                if gloc.status != 'OK':
-                    print('Location not found: "{}"'.format(location_keyword))
-                    location_keyword = None
-                else:
-                    self.location = gloc.address
-                    if SECRET_API_KEY == '':
-                        print("No API key - using default elevation {}m".format(DEFAULT_ELEVATION))
-                        self.elevation = DEFAULT_ELEVATION
-                    else:
-                        for _ in range(MAX_RETRIES):
-                            self.elevation = geocoder.elevation(gloc.latlng, key=SECRET_API_KEY).meters
-                            if self.elevation is not None:
-                                break
-                            time.sleep(RETRY_DELAY)
-                        else:
-                            print("Retries exceeded - using default elevation {}m".format(DEFAULT_ELEVATION))
-                            self.elevation = DEFAULT_ELEVATION
-
-                    (self.latitude, self.longitude) = gloc.latlng
-                    # (self.latitude, self.longitude) = (gloc.lat, gloc.lng)
-                    self.friendly_location = u"{}".format(self.location)
-                    # print(gloc.json)
-                    print()
+                place = self.find_place(location_keyword)
+                if place:
+                    self.location = location_keyword
+                    self.latitude = place['latitude']
+                    self.longitude = place['longitude']
+                    self.elevation = place['elevation']
+                    self.friendly_location = place['name']
                     break
         self.config['main']['default_location'] = self.location
-        print(self.elevation)
         self.home.elevation = self.elevation  # meters
         self.home.lat = str(self.latitude)  # +N
         self.home.lon = str(self.longitude)  # +E
@@ -770,19 +798,6 @@ class SatDataViz(object):
             fontsize=8,
         )
 
-    def get_api_key(self):
-        global SECRET_API_KEY
-        if 'GOOGLE_API_KEY' in os.environ and os.environ['GOOGLE_API_KEY']:
-            SECRET_API_KEY = os.environ['GOOGLE_API_KEY']
-        else:
-            if SECRET_API_KEY == '':
-                default_text = '<not set>'
-            else:
-                default_text = '<secret>'
-            new_key = getpass.getpass("Enter Google Maps Geocoding API key [{}]: ".format(default_text))
-            if new_key != '':
-                SECRET_API_KEY = new_key
-
 
 if __name__ == "__main__":
     print()
@@ -793,7 +808,6 @@ if __name__ == "__main__":
         location_arg = sys.argv[1]
 
     sdv = SatDataViz()
-    sdv.get_api_key()
     sdv.get_location(given_location=location_arg)
     sdv.process_sources()
     sdv.save_config()

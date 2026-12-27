@@ -29,9 +29,7 @@ OS X note: If you see `"urllib.error.URLError: <urlopen error [SSL: CERTIFICATE_
 
 ## Usage
 
-For geocoding data (converting an address to coordinates and elevation), you'll need [a Google Geocoding API key](https://developers.google.com/maps/documentation/geocoding/get-api-key). There appears to be [a generous monthly credit](https://cloud.google.com/maps-platform/pricing/) that negates the marginal cost of this. Enter the key when prompted, or set it in your environment (e.g., `export GOOGLE_API_KEY=[secret_key]` in Linux/OSX or `set GOOGLE_API_KEY=[secret_key]` in Windows) before running the app.
-
-Reminder: you can always just enter your coordinates (and optional elevation) directly to avoid this.
+Place names are looked up using [Open-Meteo's geocoding API](https://open-meteo.com/en/docs/geocoding-api), which is free for non-commercial use and doesn't need an API key. Each place is looked up once and remembered in `tledata/places.json`. If you enter coordinates (and optional elevation) instead, nothing is looked up.
 
 Run: `satellite-data-visualizer.py`
 
@@ -39,7 +37,7 @@ Enter a location (in quotes on the command line, or at the prompt):
   - H:M:S coordinates (specify N/S and E/W, or use -/+ degrees relative to N,E)
   - Decimal coordinates (-/+ degrees relative to N,E)
     - Elevation is optional with coordinate entries (default is 0.0m)
-  - or a place name, e.g., "Seattle"
+  - or the name of a city or town, e.g., "Seattle" or "Paris, TX, USA" (not a street address or landmark)
     - Elevation is automatically looked up for place name entries
 
 Tracking satellites:
@@ -77,6 +75,8 @@ This project is a fork of the code provided on Reddit by /u/chknoodle_aggie in t
 This project also includes elements of the Python 3 port of this code by pklaus as published at https://gist.github.com/pklaus/469e603b105905170992
 
 Orbital data is sourced from [CelesTrak](https://celestrak.org/) and [Mike McCants](https://www.mmccants.org/tles/index.html).
+
+Place names are looked up using [Open-Meteo](https://open-meteo.com/) (CC BY 4.0), based on data from [GeoNames](https://www.geonames.org/).
 
 ## TODO
 

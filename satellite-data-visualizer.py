@@ -33,6 +33,7 @@
 import csv
 import errno
 import getpass
+import heapq
 import http.client
 import io
 import math
@@ -64,6 +65,7 @@ DEFAULT_ELEVATION = 0.0
 CACHE_MAX_AGE_S = 2 * 60 * 60
 DOWNLOAD_TIMEOUT_S = 60
 MAX_SEARCH_MATCHES = 20  # More than this would overflow the tracking list
+MAX_SUGGESTIONS = 8
 
 
 def mkdir_checked(path):
@@ -164,6 +166,113 @@ def parse_data(data, data_format):
             print("Error: Failed to unzip data ({})".format(e))
             return []
     return PARSERS[data_format](data.decode('utf-8', errors='replace'))
+
+
+class SatSearchBox(object):
+    ''' Text box with a list of suggestions, for choosing satellites '''
+    LEFT, BOTTOM, WIDTH, HEIGHT, ROW_HEIGHT = 0.66, 0.93, 0.25, 0.035, 0.03
+
+    def __init__(self, fig, find_sats, suggest_sats, track_sats):
+        self.find_sats = find_sats
+        self.suggest_sats = suggest_sats
+        self.track_sats = track_sats  # Returns how many were newly tracked
+        self.suggestions = []
+        self.selected = None
+        self.last_text = ''
+
+        self.box_ax = fig.add_axes([self.LEFT, self.BOTTOM, self.WIDTH, self.HEIGHT])
+        self.box = mpl.widgets.TextBox(self.box_ax, 'Find satellite: ')
+        self.status = self.box_ax.text(
+            0.0, -0.25, 'Name or catalog number, then Enter',
+            transform=self.box_ax.transAxes, verticalalignment='top')
+        self.list_ax = fig.add_axes(
+            [self.LEFT, self.BOTTOM - self.ROW_HEIGHT, self.WIDTH, self.ROW_HEIGHT],
+            zorder=10, visible=False, xticks=[], yticks=[])
+
+        # Connected after the TextBox's own handlers, so these run second
+        self.box.on_text_change(self._on_change)
+        self.box.on_submit(self._on_submit)
+        fig.canvas.mpl_connect('key_press_event', self._on_key)
+        fig.canvas.mpl_connect('button_press_event', self._on_click)
+
+    def _set_text(self, text):
+        ''' Set the text without the submit event that set_val() would send '''
+        self.box.eventson = False
+        self.box.cursor_index = len(text)
+        self.box.set_val(text)
+        self.box.eventson = True
+        self.box.cursor.set_visible(self.box.capturekeystrokes)
+        self.last_text = text
+
+    def _show_suggestions(self, sats, selected=None):
+        self.suggestions = sats
+        self.selected = selected
+        self.list_ax.set_visible(bool(sats))
+        for artist in list(self.list_ax.texts) + list(self.list_ax.patches):
+            artist.remove()
+        if not sats:
+            return
+        height = self.ROW_HEIGHT * len(sats)
+        self.list_ax.set_position([self.LEFT, self.BOTTOM - height, self.WIDTH, height])
+        self.list_ax.set(xlim=(0, 1), ylim=(len(sats), 0))
+        if selected is not None:
+            self.list_ax.axhspan(selected, selected + 1, color='#cce4ff')
+        for row, sat in enumerate(sats):
+            self.list_ax.text(
+                0.02, row + 0.5, '{} [{}]'.format(sat['name'], sat['number']),
+                verticalalignment='center', parse_math=False, clip_on=True)
+
+    def _track(self, sats):
+        added = self.track_sats(sats)
+        self.status.set_text('{} found, {} added'.format(len(sats), added))
+        self._set_text('')
+        self._show_suggestions([])
+
+    def _on_change(self, text):
+        if text != self.last_text:  # Also called for keys that don't change the text
+            self.last_text = text
+            self._show_suggestions(self.suggest_sats(text))
+
+    def _on_submit(self, text):
+        # TextBox also submits when focus is lost, but only Enter should search
+        if not self.box.capturekeystrokes or not text.strip():
+            return
+        if self.selected is not None:
+            self._track([self.suggestions[self.selected]])
+            return
+        matches = self.find_sats(text)
+        if matches and len(matches) <= MAX_SEARCH_MATCHES:
+            self._track(matches)
+            return
+        self._show_suggestions([])
+        if matches:
+            self.status.set_text('{} matches, please be more specific'.format(len(matches)))
+        else:
+            self.status.set_text('No matches')
+
+    def _on_key(self, event):
+        if not self.box.capturekeystrokes or not self.suggestions:
+            return
+        count = len(self.suggestions)
+        if event.key == 'down':
+            self._show_suggestions(self.suggestions, 0 if self.selected is None else (self.selected + 1) % count)
+        elif event.key == 'up':
+            self._show_suggestions(self.suggestions, ((self.selected or 0) - 1) % count)
+        elif event.key == 'tab':
+            self._set_text(self.suggestions[self.selected or 0]['name'])
+            self._show_suggestions(self.suggest_sats(self.last_text))
+        elif event.key == 'escape':
+            self._show_suggestions([])
+
+    def _on_click(self, event):
+        if event.inaxes is self.list_ax:
+            row = int(event.ydata)
+            if event.button == 1 and 0 <= row < len(self.suggestions):
+                self._track([self.suggestions[row]])
+        elif event.inaxes is self.box_ax:
+            self._show_suggestions(self.suggest_sats(self.box.text))
+        else:
+            self._show_suggestions([])
 
 
 class SatDataViz(object):
@@ -424,6 +533,25 @@ class SatDataViz(object):
                  or number == s['number'].casefold()]
         return exact or [s for s in self.savedsats if text in s['name'].casefold()]
 
+    def suggest_sats(self, text):
+        ''' Get the best few matches for partially typed text '''
+        text = text.strip().casefold()
+        if not text:
+            return []
+        ranked = []
+        for idx, sat in enumerate(self.savedsats):
+            name = sat['name'].casefold()
+            if name.startswith(text):
+                rank = 0
+            elif sat['number'].lstrip('0').startswith(text) or sat['designator'].casefold().startswith(text):
+                rank = 1
+            elif text in name:
+                rank = 2
+            else:
+                continue
+            ranked.append((rank, name, idx))
+        return [self.savedsats[idx] for _, _, idx in heapq.nsmallest(MAX_SUGGESTIONS, ranked)]
+
     def plot_sats(self):
         warnings.filterwarnings(
             "ignore",
@@ -463,16 +591,17 @@ class SatDataViz(object):
                 return
             self.curr_time = time.time()
             update_lock.acquire(True)
-            for plot_idx in event.ind:
-                satdata = plotted_sats[plot_idx]
-                # print(satdata['name'], "plot_idx=", satdata['plot_idx'])
-                if satdata['picked']:
-                    satdata['picked'] = False
-                    if satdata in picked_sats:
-                        picked_sats.remove(satdata)
-                else:
-                    satdata['picked'] = True
-                    picked_sats.append(satdata)
+            # Several markers can be under the cursor, so use the nearest one
+            points = event.artist.get_offset_transform().transform(event.artist.get_offsets()[event.ind])
+            distances = np.hypot(points[:, 0] - event.mouseevent.x, points[:, 1] - event.mouseevent.y)
+            satdata = plotted_sats[event.ind[np.argmin(distances)]]
+            if satdata['picked']:
+                satdata['picked'] = False
+                if satdata in picked_sats:
+                    picked_sats.remove(satdata)
+            else:
+                satdata['picked'] = True
+                picked_sats.append(satdata)
             update_lock.release()
             # print("Picked  out", time.time(), event.mouseevent)
         fig.canvas.mpl_connect('pick_event', onpick)
@@ -494,35 +623,17 @@ class SatDataViz(object):
             update_lock.release()
         fig.canvas.mpl_connect('button_press_event', onclick)
 
-        search_ax = fig.add_axes([0.66, 0.93, 0.25, 0.035])
-        search_box = mpl.widgets.TextBox(search_ax, 'Find satellite: ')
-        search_status = search_ax.text(
-            0.0, -0.25, 'Name or catalog number, then Enter',
-            transform=search_ax.transAxes, verticalalignment='top')
-
-        def onsearch(text):
-            ''' Add matching satellites to the tracking list '''
-            # TextBox also submits when focus is lost, but only Enter should search
-            if not search_box.capturekeystrokes or not text.strip():
-                return
-            matches = self.find_sats(text)
-            if not matches:
-                search_status.set_text('No matches')
-                return
-            if len(matches) > MAX_SEARCH_MATCHES:
-                search_status.set_text('{} matches, please be more specific'.format(len(matches)))
-                return
+        def track_sats(sats):
             with update_lock:
-                added = [s for s in matches if not s['picked']]
+                added = [s for s in sats if not s['picked']]
                 for satdata in added:
                     satdata['picked'] = True
                     picked_sats.append(satdata)
-            search_status.set_text('{} found, {} added'.format(len(matches), len(added)))
-            search_box.cursor_index = 0
-            search_box.set_val('')
-        search_box.on_submit(onsearch)
+            return len(added)
+        # Keep a reference, since matplotlib only holds weak ones to the handlers
+        search_box = SatSearchBox(fig, self.find_sats, self.suggest_sats, track_sats)  # noqa: F841
 
-        labels_ax = fig.add_axes([0.655, 0.865, 0.12, 0.035], frameon=False)
+        labels_ax = fig.add_axes([0.595, 0.03, 0.12, 0.035], frameon=False)
         labels_check = mpl.widgets.CheckButtons(labels_ax, ['Show labels'], [True])
 
         while True:
@@ -633,39 +744,35 @@ class SatDataViz(object):
             )
 
     def notate_sat_data(self, ax, noted_sats):
-        notes = ["Tracking list:\n"]
+        row = '{:<3.3} {:<25.25} {:<9.9} {:<11.11} {:>6} {:>6} {:>6} {:>6}'
+        notes = ['Tracking list:', '']
+        if noted_sats:
+            notes.append(row.format('Src', 'Name', 'Number', 'Designator', 'Alt', 'Az', 'RA', 'Dec'))
+        else:
+            notes.append('(none)')
         for satdata in noted_sats:
-            label = '[{:s}] "{:s}" [{:s}/{:s}]'.format(
-                satdata['source_num'],
-                satdata['name'],
-                satdata['number'],
-                satdata['designator'],
-            )
             # PyEphem can leave bogus values behind when it can't compute a position
             if satdata['has_position']:
-                position = '(alt={:0.2f} az={:0.2f}) (ra={:0.2f} dec={:0.2f})'.format(
-                    math.degrees(satdata['body'].alt),
-                    math.degrees(satdata['body'].az),
-                    math.degrees(satdata['body'].ra),
-                    math.degrees(satdata['body'].dec),
-                )
+                body = satdata['body']
+                position = ['{:.2f}'.format(math.degrees(angle))
+                            for angle in (body.alt, body.az, body.ra, body.dec)]
             else:
-                position = '(position unavailable)'
-            notes.append('{} {}'.format(label, position))
-        if len(notes) <= 1:
-            notes.append("(none)")
+                position = ['n/a'] * 4
+            notes.append(row.format(
+                satdata['source_num'], satdata['name'], satdata['number'], satdata['designator'], *position))
         ax.annotate(
             '\n'.join(notes),
             xy=(0.0, 0.0),  # theta, radius
             xytext=(math.pi / 2.0, 1.25),    # fraction, fraction
             horizontalalignment='left',
             verticalalignment='center',
+            family='monospace',
+            fontsize=8,
         )
 
     def get_api_key(self):
         global SECRET_API_KEY
         if 'GOOGLE_API_KEY' in os.environ and os.environ['GOOGLE_API_KEY']:
-            print(os.environ['GOOGLE_API_KEY'])
             SECRET_API_KEY = os.environ['GOOGLE_API_KEY']
         else:
             if SECRET_API_KEY == '':

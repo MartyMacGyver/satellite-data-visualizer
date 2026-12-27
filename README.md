@@ -47,7 +47,8 @@ Tracking satellites:
   - Click a satellite to add it to the tracking list, or click it again to remove it
   - Or click the "Find satellite" box, type a name (or part of one), catalog number or international designator, and press Enter
     - Satellites below the horizon can be tracked too, and have a negative altitude
-    - Searches with more than 20 matches aren't added
+    - Suggestions appear as you type: click one, or use the up/down arrows and Enter. Tab completes the name.
+    - Without a suggestion selected, Enter adds every match, up to 20
   - Right-click an empty area to clear the list
 
 Interesting locations (elevations for coordinate pairs are up to the user):
@@ -79,7 +80,6 @@ Orbital data is sourced from [CelesTrak](https://celestrak.org/) and [Mike McCan
 
 ## TODO
 
- - Make the list font smaller
  - Exclude objects that have decayed by this time (https://celestrak.com/satcat/decayed.php)
  - Show TLE epoch in list view (https://space.stackexchange.com/questions/13825/how-to-obtain-utc-of-the-epoch-time-in-a-satellite-tle-two-line-element)
  - Add links in list view to https://www.n2yo.com or similar

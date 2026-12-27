@@ -23,24 +23,28 @@
     Based on code by user /u/chknoodle_aggie 2015-08-14 as posted in
     https://www.reddit.com/radius/Python/comments/3gwzjr/using_pyephem_i_just_plotted_every_tleinfo/
 
-    More about TLE:
+    More about GP data and TLE:
+    https://celestrak.org/NORAD/documentation/gp-data-formats.php
     https://en.wikipedia.org/wiki/Two-line_element_set
     http://spaceflight.nasa.gov/realdata/sightings/SSapplications/Post/JavaSSOP/SSOP_Help/tle_def.html
 
 """
 
+import csv
 import errno
 import getpass
+import http.client
+import io
 import math
 import os
 import os.path
 import sys
 import threading
 import time
-import urllib
+import urllib.error
 import warnings
 import zipfile
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from urllib.request import Request, urlopen
 
 import ephem
@@ -54,6 +58,10 @@ SECRET_API_KEY = ''
 RETRY_DELAY = 0.5
 MAX_RETRIES = 10
 DEFAULT_ELEVATION = 0.0
+# CelesTrak checks for new data every 2 hours, refuses repeat downloads in between,
+# and firewalls clients that accumulate too many errors
+CACHE_MAX_AGE_S = 2 * 60 * 60
+DOWNLOAD_TIMEOUT_S = 60
 
 
 def mkdir_checked(path):
@@ -69,16 +77,91 @@ def sanitize_filename(name):
     return "".join(c for c in name if c.isalnum() or c in ok_chars).rstrip()
 
 
-def dequote(s):
-    """
-    From https://stackoverflow.com/a/20577580/760905
-    If a string has single or double quotes around it, remove them.
-    Make sure the pair of quotes match.
-    If a matching pair of quotes is not found, return the string unchanged.
-    """
-    if (s[0] == s[-1]) and s.startswith(("'", '"')):
-        return s[1:-1]
-    return s
+def format_catalog_number(number):
+    ''' Normalize so the same object matches across TLE and GP sources '''
+    return number.strip().zfill(5)
+
+
+def parse_tle(text):
+    ''' Parse TLE data (with or without name lines) into a list of satellites '''
+    lines = [line.rstrip() for line in text.splitlines() if line.strip()]
+    sats = []
+    name = ''
+    idx = 0
+    while idx < len(lines):
+        line1 = lines[idx]
+        line2 = lines[idx + 1] if idx + 1 < len(lines) else ''
+        if not (line1.startswith('1 ') and line2.startswith('2 ')):
+            name = line1[2:] if line1.startswith('0 ') else line1
+            idx += 1
+            continue
+        number = format_catalog_number(line1[2:7])
+        try:
+            body = ephem.readtle(name.strip() or number, line1, line2)
+        except ValueError as e:
+            print("Error: skipping invalid TLE ({})".format(e))
+            print("       " + name)
+            print("       " + line1)
+            print("       " + line2)
+            print()
+        else:
+            sats.append({
+                'name': body.name,
+                'number': number,
+                'designator': line1[9:17].strip(),
+                'body': body,
+            })
+        name = ''
+        idx += 2
+    return sats
+
+
+def parse_gp_csv(text):
+    ''' Parse GP data (CSV with CCSDS OMM keywords) into a list of satellites '''
+    sats = []
+    for row in csv.DictReader(io.StringIO(text)):
+        try:
+            # PyEphem has no GP reader, so set the fields that readtle() would.
+            body = ephem.EarthSatellite()
+            body.name = row['OBJECT_NAME']
+            body._epoch = ephem.Date(row['EPOCH'].replace('-', '/').replace('T', ' '))
+            body._n = float(row['MEAN_MOTION'])
+            body._e = float(row['ECCENTRICITY'])
+            body._inc = float(row['INCLINATION'])
+            body._raan = float(row['RA_OF_ASC_NODE'])
+            body._ap = float(row['ARG_OF_PERICENTER'])
+            body._M = float(row['MEAN_ANOMALY'])
+            body._decay = float(row['MEAN_MOTION_DOT'])
+            body._drag = float(row['BSTAR'])
+            body._orbit = int(row['REV_AT_EPOCH'])
+            body.catalog_number = int(row['NORAD_CAT_ID'])
+            sats.append({
+                'name': body.name,
+                'number': format_catalog_number(row['NORAD_CAT_ID']),
+                'designator': row['OBJECT_ID'],
+                'body': body,
+            })
+        except KeyError as e:
+            print("Error: not GP data, missing column {}".format(e))
+            return []
+        except (AttributeError, TypeError, ValueError) as e:
+            print("Error: skipping invalid GP record ({}): {}".format(e, row))
+    return sats
+
+
+PARSERS = {'tle': parse_tle, 'csv': parse_gp_csv}
+
+
+def parse_data(data, data_format):
+    ''' Parse raw file contents, unzipping if necessary '''
+    if zipfile.is_zipfile(io.BytesIO(data)):
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as zip_data:
+                data = zip_data.read(zip_data.namelist()[0])
+        except (IndexError, RuntimeError, zipfile.BadZipFile) as e:
+            print("Error: Failed to unzip data ({})".format(e))
+            return []
+    return PARSERS[data_format](data.decode('utf-8', errors='replace'))
 
 
 class SatDataViz(object):
@@ -160,116 +243,79 @@ class SatDataViz(object):
         # self.config.unrepr = True
         self.config.write()
 
-    def readTLEfile(self, source):
-        ''' Get and read a TLE file (unzip if necessary) '''
-        source_name = source['name']
-        source_file = os.path.join(self.data_dir, sanitize_filename(source['file']))
-        source_url = source['url']
-        print('Querying TLE data source \"{}\" at {}'.format(source_name, source_url))
-        fallback_mode = False
-        new_etag = ''
-        try:
-            req = Request(source_url, headers={'User-Agent': self.user_agent})
-            response = urlopen(req)
-            headers = response.info()
-            new_etag = dequote(headers["ETag"])
-            new_size = int(headers["Content-Length"])
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as e:
-            print("Error: Failed to query url ({})".format(e))
-            fallback_mode = True
-        curr_size = 0
-        if os.path.isfile(source_file):
-            curr_size = os.path.getsize(source_file)
-            curr_modtime = time.ctime(os.path.getmtime(source_file))
-            print('Checking local TLE data {} ({}, {})'.format(
-                  source_file, curr_size, curr_modtime))
-        else:
-            if fallback_mode:
-                print('Cannot access current or cached TLE data for this site, skipping')
-                return None
-        if fallback_mode or (
-                source['etag'] == new_etag and curr_size == new_size):
-            print('Using existing TLE data')
-        else:
-            print('Retrieving TLE data')
-            try:
-                data = response.read()
-            except urllib.error.HTTPError as e:
-                print("Error: Failed to download data ({})".format(e))
-                print("Will use existing data if present")
-            else:
-                source['etag'] = new_etag
-                source['size'] = new_size
-            with open(source_file, 'wb') as f:
-                f.write(data)
-            print('{} updated'.format(source_file))
-        if source_file.lower().endswith('.zip'):
-            print('Unzipping {}...'.format(source_file))
-            zip_data = zipfile.ZipFile(source_file)
-            zip_data.extractall(path=self.data_dir)
-            source_file = os.path.join(self.data_dir, sanitize_filename(zip_data.namelist()[0]))
-            print('Extracted {}'.format(zip_data.namelist()))
-        temp_content = []
-        with open(source_file) as f:
-            for aline in f:
-                temp_content.append(aline.replace('\n', ''))
-            print(len(temp_content) // 3,
-                  'TLEs loaded from {}'.format(source_file))
-        return temp_content
+    def load_source(self, source):
+        ''' Get satellites from a data source, downloading only if the cache is stale '''
+        data_format = source.get('format', 'tle').lower()
+        if data_format not in PARSERS:
+            print("Error: unknown format '{}' (expected one of: {}), skipping".format(
+                data_format, ', '.join(sorted(PARSERS))))
+            return []
+        cache_file = os.path.join(self.data_dir, sanitize_filename(source['file']))
+        cached_sats = []
+        if os.path.isfile(cache_file):
+            with open(cache_file, 'rb') as f:
+                cached_sats = parse_data(f.read(), data_format)
+        if cached_sats:
+            cache_age = time.time() - os.path.getmtime(cache_file)
+            if 0 <= cache_age < CACHE_MAX_AGE_S:
+                print('Using recently checked data in {}'.format(cache_file))
+                return cached_sats
 
-    def process_tle_data(self):
-        ''' Process each TLE entry '''
-        self.savedsats = []
-        bodies_dedup = {}
-        tleSources = [s for s in self.config.sections if s.startswith('source ')]
-        for source_section in tleSources:
-            source = self.config[source_section]
+        print('Downloading {}'.format(source['url']))
+        server_replied = True
+        try:
+            req = Request(source['url'], headers={'User-Agent': self.user_agent})
+            with urlopen(req, timeout=DOWNLOAD_TIMEOUT_S) as response:
+                data = response.read()
+        except urllib.error.HTTPError as e:
+            print("Error: Failed to download data ({})".format(e))
+        except (OSError, http.client.HTTPException) as e:
+            print("Error: Failed to reach site ({})".format(e))
+            server_replied = False
+        else:
+            # Dead sites can return a web page, so only cache data that parses
+            sats = parse_data(data, data_format)
+            if sats:
+                temp_file = cache_file + '.tmp'
+                with open(temp_file, 'wb') as f:
+                    f.write(data)
+                os.replace(temp_file, cache_file)
+                return sats
+            print("Error: Download contains no usable {} data".format(data_format))
+
+        if not cached_sats:
+            print('No cached data for this source, skipping')
+            return []
+        print('Using existing data in {}'.format(cache_file))
+        if server_replied:
+            os.utime(cache_file)  # Don't ask again until the cache is stale
+        return cached_sats
+
+    def process_sources(self):
+        ''' Load every source, merging objects that appear in more than one '''
+        sats_by_number = {}
+        for section in self.config.sections:
+            if not section.startswith('source '):
+                continue
+            source = self.config[section]
             print("Processing {}".format(source['name']))
-            temp_content = self.readTLEfile(source=source)
-            if temp_content:
-                i_name = 0
-                while 3 * i_name + 2 <= len(temp_content):
-                    rawTLEname = temp_content[3 * i_name + 0]
-                    rawTLEdat1 = temp_content[3 * i_name + 1]
-                    rawTLEdat2 = temp_content[3 * i_name + 2]
-                    partsTLEdat1 = rawTLEdat1.split()
-                    try:
-                        body = ephem.readtle(rawTLEname, rawTLEdat1, rawTLEdat2)
-                    except ValueError:
-                        print("Error: line does not conform to tle format")
-                        print("       " + rawTLEname)
-                        print("       " + rawTLEdat1)
-                        print("       " + rawTLEdat2)
-                        print()
-                    else:
-                        number = partsTLEdat1[1]
-                        designator = partsTLEdat1[2]
-                        (body_namepart, body_datapart) = body.writedb().split(',', 1)
-                        new_sat = {
-                            'name': body.name,
-                            'number': number,
-                            'designator': designator,
-                            'source_num': source_section.split(' ', 1)[1],
-                            'source_name': source['name'],
-                            'color': source['color'],
-                            'body': body,
-                            'picked': False,
-                        }
-                        # # Handling specially selected objects
-                        # if new_sat['name'] == 'TIANGONG 1':
-                        #     new_sat['color'] = '#FFFF00'
-                        #     print(new_sat)
-                        if body_datapart in bodies_dedup:
-                            sat_index = bodies_dedup[body_datapart]
-                            self.savedsats[sat_index] = new_sat
-                            # print("Updated idx {} for '{}'".format(sat_index, body_namepart))
-                            print("Updated entry for '{}'".format(body_namepart))
-                        else:
-                            self.savedsats.append(new_sat)
-                            sat_index = len(self.savedsats) - 1
-                            bodies_dedup[body_datapart] = sat_index
-                    i_name += 1
+            sats = self.load_source(source)
+            for sat in sats:
+                sat.update({
+                    'source_num': section.split(' ', 1)[1],
+                    'source_name': source['name'],
+                    'color': source['color'],
+                    'picked': False,
+                })
+                # Later sources set the color and label; the newest elements set the position
+                previous = sats_by_number.get(sat['number'])
+                if previous and previous['body']._epoch > sat['body']._epoch:
+                    sat['body'] = previous['body']
+                sats_by_number[sat['number']] = sat
+            print('{} satellites loaded'.format(len(sats)))
             print()
+        self.savedsats = list(sats_by_number.values())
+        print('{} unique satellites'.format(len(self.savedsats)))
 
     def _parse_coords(self, coords):
         coord_parts = [s.strip() for s in coords.split(',')]
@@ -376,9 +422,9 @@ class SatDataViz(object):
             int(self.window_size[1]) / float(DPI))
         # mng = self.plt.get_current_fig_manager()
         # mng.resize(1600,900)
-        fig.canvas.set_window_title(self.win_label)
+        fig.canvas.manager.set_window_title(self.win_label)
         self.curr_time = time.time()
-        self.curr_date = datetime.utcnow()
+        self.curr_date = datetime.now(timezone.utc)
         errored_sats = set()
         picked_sats = []
         plotted_sats = []
@@ -441,7 +487,7 @@ class SatDataViz(object):
             if self.secs_per_step:
                 self.curr_date += timedelta(seconds=self.secs_per_step)
             else:
-                self.curr_date = datetime.utcnow()
+                self.curr_date = datetime.now(timezone.utc)
             self.home.date = self.curr_date
             theta_plot = []
             radius_plot = []
@@ -507,6 +553,7 @@ class SatDataViz(object):
             ax.set_theta_direction(-1)  # clockwise
             ax.set_rmax(1.0)
             ax.grid(True)
+            ax.set_xticks(np.arange(8) * np.pi / 4.0)
             ax.xaxis.set_ticklabels(['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'])
             ax.yaxis.set_ticklabels([])  # hide radial tick labels
             self.notate_sat_data(ax=ax, noted_sats=picked_sats)
@@ -572,7 +619,7 @@ if __name__ == "__main__":
     sdv = SatDataViz()
     sdv.get_api_key()
     sdv.get_location(given_location=location_arg)
-    sdv.process_tle_data()
+    sdv.process_sources()
     sdv.save_config()
     sdv.plot_sats()
 

@@ -1,5 +1,5 @@
 configobj
-ephem
+ephem~=4.2
 geocoder
 matplotlib
 numpy

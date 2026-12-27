@@ -1,10 +1,10 @@
 # Satellite Data Visualizer for Python
 
-A Python 3.6+ tool for visualizing satellite positions from using TLE (two-line element set) formatted data using matplotlib and your choice of graphical backends (Tcl/Tk by default).
+A Python 3.6+ tool for visualizing satellite positions from GP (general perturbations) orbital data, in CSV or TLE (two-line element set) format, using matplotlib and your choice of graphical backends (Tcl/Tk by default).
 
 ![Sample screenshot](/docs/screenshot.jpg?raw=true)
 
-More about TLE data at https://en.wikipedia.org/wiki/Two-line_element_set
+More about [GP data formats](https://celestrak.org/NORAD/documentation/gp-data-formats.php) and [TLE data](https://en.wikipedia.org/wiki/Two-line_element_set)
 
 Note: This is developed and tested using Python 3.6 on Windows and cross-tested using Python 3.6 on OS X, but as long as the same libraries are available in your OS this should work there as well.
 
@@ -52,13 +52,22 @@ Interesting locations (elevations for coordinate pairs are up to the user):
   - 00:00:00.0N, xxx:xx:xx.xE = Longitudes along the equator
   - "Pontianak, Indonesia" and "Quito, Ecuador" are places right on the equator
 
+## Data sources
+
+Sources are listed in `config.ini`. Each has a `format`:
+
+  - `csv` for GP data in CSV format, such as [CelesTrak's current data](https://celestrak.org/NORAD/elements/)
+  - `tle` for two-line element sets, optionally zipped (the default). This format can't represent the 6-digit catalog numbers given to newer objects.
+
+Downloads are cached in `tledata` and aren't requested again for 2 hours. CelesTrak refuses repeat downloads of data that hasn't changed and may block clients that keep trying, so avoid deleting the cache.
+
 ## Credits
 
 This project is a fork of the code provided on Reddit by /u/chknoodle_aggie in the thread https://www.reddit.com/r/Python/comments/3gwzjr/using_pyephem_i_just_plotted_every_tleinfo/
 
 This project also includes elements of the Python 3 port of this code by pklaus as published at https://gist.github.com/pklaus/469e603b105905170992
 
-Some TLE data is sourced from http://www.tle.info/ - this site appears to be IPv6-only now so if you have problems downloading from there be sure you are using an IPv6-capable connection.
+Orbital data is sourced from [CelesTrak](https://celestrak.org/) and [Mike McCants](https://www.mmccants.org/tles/index.html).
 
 ## TODO
 

@@ -1,5 +1,4 @@
 configobj
-ephem
-geocoder
+ephem~=4.2
 matplotlib
 numpy

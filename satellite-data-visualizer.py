@@ -4,7 +4,7 @@
     Satellite Data Visualizer for Python
     ---------------------------------------------------------------------------
 
-    Copyright (c) 2015-2022 Martin F. Falatic
+    Copyright (c) 2015-2026 Martin F. Falatic
 
     Licensed under the Apache License, Version 2.0 (the "License");
     you may not use this file except in compliance with the License.
@@ -23,37 +23,51 @@
     Based on code by user /u/chknoodle_aggie 2015-08-14 as posted in
     https://www.reddit.com/radius/Python/comments/3gwzjr/using_pyephem_i_just_plotted_every_tleinfo/
 
-    More about TLE:
+    More about GP data and TLE:
+    https://celestrak.org/NORAD/documentation/gp-data-formats.php
     https://en.wikipedia.org/wiki/Two-line_element_set
     http://spaceflight.nasa.gov/realdata/sightings/SSapplications/Post/JavaSSOP/SSOP_Help/tle_def.html
 
 """
 
+import csv
 import errno
-import getpass
+import heapq
+import http.client
+import io
+import json
 import math
 import os
 import os.path
 import sys
 import threading
 import time
-import urllib
+import urllib.error
+import urllib.parse
 import warnings
 import zipfile
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from typing import Any
 from urllib.request import Request, urlopen
 
 import ephem
-import geocoder
 import matplotlib as mpl
 import matplotlib.pyplot
 import numpy as np
 from configobj import ConfigObj
+from matplotlib.markers import MarkerStyle
+from matplotlib.widgets import CheckButtons, TextBox
 
-SECRET_API_KEY = ''
-RETRY_DELAY = 0.5
-MAX_RETRIES = 10
-DEFAULT_ELEVATION = 0.0
+GEOCODING_URL = 'https://geocoding-api.open-meteo.com/v1/search'
+GEOCODING_TIMEOUT_S = 15
+# CelesTrak checks for new data every 2 hours, refuses repeat downloads in between,
+# and firewalls clients that accumulate too many errors
+CACHE_MAX_AGE_S = 2 * 60 * 60
+DOWNLOAD_TIMEOUT_S = 60
+MAX_SEARCH_MATCHES = 20  # More than this would overflow the tracking list
+MAX_SUGGESTIONS = 8
+COMPASS_POINTS = ('N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE',
+                  'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW')
 
 
 def mkdir_checked(path):
@@ -69,16 +83,212 @@ def sanitize_filename(name):
     return "".join(c for c in name if c.isalnum() or c in ok_chars).rstrip()
 
 
-def dequote(s):
-    """
-    From https://stackoverflow.com/a/20577580/760905
-    If a string has single or double quotes around it, remove them.
-    Make sure the pair of quotes match.
-    If a matching pair of quotes is not found, return the string unchanged.
-    """
-    if (s[0] == s[-1]) and s.startswith(("'", '"')):
-        return s[1:-1]
-    return s
+def format_catalog_number(number):
+    ''' Normalize so the same object matches across TLE and GP sources '''
+    return number.strip().zfill(5)
+
+
+def friendly_position(alt, az):
+    ''' Describe where to look, given degrees, e.g., "78.2\N{DEGREE SIGN} NNW" '''
+    point = COMPASS_POINTS[round(az / 22.5) % len(COMPASS_POINTS)]
+    return '{:.1f}\N{DEGREE SIGN} {}'.format(alt, point)
+
+
+def friendly_age(days):
+    ''' Describe an age briefly, e.g., "0.4d", "35d" or "5.5y" '''
+    if abs(days) < 10:
+        return '{:.1f}d'.format(days)
+    if abs(days) < 365:
+        return '{:.0f}d'.format(days)
+    return '{:.1f}y'.format(days / 365.25)
+
+
+def parse_tle(text):
+    ''' Parse TLE data (with or without name lines) into a list of satellites '''
+    lines = [line.rstrip() for line in text.splitlines() if line.strip()]
+    sats = []
+    name = ''
+    idx = 0
+    while idx < len(lines):
+        line1 = lines[idx]
+        line2 = lines[idx + 1] if idx + 1 < len(lines) else ''
+        if not (line1.startswith('1 ') and line2.startswith('2 ')):
+            name = line1[2:] if line1.startswith('0 ') else line1
+            idx += 1
+            continue
+        number = format_catalog_number(line1[2:7])
+        try:
+            body = ephem.readtle(name.strip() or number, line1, line2)
+        except ValueError as e:
+            print("Error: skipping invalid TLE ({})".format(e))
+            print("       " + name)
+            print("       " + line1)
+            print("       " + line2)
+            print()
+        else:
+            sats.append({
+                'name': body.name,
+                'number': number,
+                'designator': line1[9:17].strip(),
+                'body': body,
+            })
+        name = ''
+        idx += 2
+    return sats
+
+
+def parse_gp_csv(text):
+    ''' Parse GP data (CSV with CCSDS OMM keywords) into a list of satellites '''
+    sats = []
+    for row in csv.DictReader(io.StringIO(text)):
+        try:
+            # PyEphem has no GP reader, so set the fields that readtle() would.
+            body = ephem.EarthSatellite()
+            body.name = row['OBJECT_NAME']
+            body._epoch = ephem.Date(row['EPOCH'].replace('-', '/').replace('T', ' '))
+            body._n = float(row['MEAN_MOTION'])
+            body._e = float(row['ECCENTRICITY'])
+            body._inc = float(row['INCLINATION'])
+            body._raan = float(row['RA_OF_ASC_NODE'])
+            body._ap = float(row['ARG_OF_PERICENTER'])
+            body._M = float(row['MEAN_ANOMALY'])
+            body._decay = float(row['MEAN_MOTION_DOT'])
+            body._drag = float(row['BSTAR'])
+            body._orbit = int(row['REV_AT_EPOCH'])
+            sats.append({
+                'name': body.name,
+                'number': format_catalog_number(row['NORAD_CAT_ID']),
+                'designator': row['OBJECT_ID'],
+                'body': body,
+            })
+        except KeyError as e:
+            print("Error: not GP data, missing column {}".format(e))
+            return []
+        except (AttributeError, TypeError, ValueError) as e:
+            print("Error: skipping invalid GP record ({}): {}".format(e, row))
+    return sats
+
+
+PARSERS = {'tle': parse_tle, 'csv': parse_gp_csv}
+
+
+def parse_data(data, data_format):
+    ''' Parse raw file contents, unzipping if necessary '''
+    if zipfile.is_zipfile(io.BytesIO(data)):
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as zip_data:
+                data = zip_data.read(zip_data.namelist()[0])
+        except (IndexError, RuntimeError, zipfile.BadZipFile) as e:
+            print("Error: Failed to unzip data ({})".format(e))
+            return []
+    return PARSERS[data_format](data.decode('utf-8', errors='replace'))
+
+
+class SatSearchBox(object):
+    ''' Text box with a list of suggestions, for choosing satellites '''
+    LEFT, BOTTOM, WIDTH, HEIGHT, ROW_HEIGHT = 0.66, 0.93, 0.25, 0.035, 0.03
+
+    def __init__(self, fig, find_sats, suggest_sats, track_sats):
+        self.find_sats = find_sats
+        self.suggest_sats = suggest_sats
+        self.track_sats = track_sats  # Returns how many were newly tracked
+        self.suggestions = []
+        self.selected = None
+        self.last_text = ''
+
+        self.box_ax = fig.add_axes((self.LEFT, self.BOTTOM, self.WIDTH, self.HEIGHT))
+        self.box = TextBox(self.box_ax, 'Find satellite: ')
+        self.status = self.box_ax.text(
+            0.0, -0.25, 'Name or catalog number, then Enter',
+            transform=self.box_ax.transAxes, verticalalignment='top')
+        self.list_ax = fig.add_axes(
+            (self.LEFT, self.BOTTOM - self.ROW_HEIGHT, self.WIDTH, self.ROW_HEIGHT),
+            zorder=10, visible=False, xticks=[], yticks=[])
+
+        # Connected after the TextBox's own handlers, so these run second
+        self.box.on_text_change(self._on_change)
+        self.box.on_submit(self._on_submit)
+        fig.canvas.mpl_connect('key_press_event', self._on_key)
+        fig.canvas.mpl_connect('button_press_event', self._on_click)
+
+    def _set_text(self, text):
+        ''' Set the text without the submit event that set_val() would send '''
+        self.box.eventson = False
+        self.box.cursor_index = len(text)
+        self.box.set_val(text)
+        self.box.eventson = True
+        self.box.cursor.set_visible(self.box.capturekeystrokes)
+        self.last_text = text
+
+    def _show_suggestions(self, sats, selected=None):
+        self.suggestions = sats
+        self.selected = selected
+        self.list_ax.set_visible(bool(sats))
+        for artist in list(self.list_ax.texts) + list(self.list_ax.patches):
+            artist.remove()
+        if not sats:
+            return
+        height = self.ROW_HEIGHT * len(sats)
+        self.list_ax.set_position([self.LEFT, self.BOTTOM - height, self.WIDTH, height])
+        self.list_ax.set(xlim=(0, 1), ylim=(len(sats), 0))
+        if selected is not None:
+            self.list_ax.axhspan(selected, selected + 1, color='#cce4ff')
+        for row, sat in enumerate(sats):
+            self.list_ax.text(
+                0.02, row + 0.5, '{} [{}]'.format(sat['name'], sat['number']),
+                verticalalignment='center', parse_math=False, clip_on=True)
+
+    def _track(self, sats):
+        added = self.track_sats(sats)
+        self.status.set_text('{} found, {} added'.format(len(sats), added))
+        self._set_text('')
+        self._show_suggestions([])
+
+    def _on_change(self, text):
+        if text != self.last_text:  # Also called for keys that don't change the text
+            self.last_text = text
+            self._show_suggestions(self.suggest_sats(text))
+
+    def _on_submit(self, text):
+        # TextBox also submits when focus is lost, but only Enter should search
+        if not self.box.capturekeystrokes or not text.strip():
+            return
+        if self.selected is not None:
+            self._track([self.suggestions[self.selected]])
+            return
+        matches = self.find_sats(text)
+        if matches and len(matches) <= MAX_SEARCH_MATCHES:
+            self._track(matches)
+            return
+        self._show_suggestions([])
+        if matches:
+            self.status.set_text('{} matches, please be more specific'.format(len(matches)))
+        else:
+            self.status.set_text('No matches')
+
+    def _on_key(self, event):
+        if not self.box.capturekeystrokes or not self.suggestions:
+            return
+        count = len(self.suggestions)
+        if event.key == 'down':
+            self._show_suggestions(self.suggestions, 0 if self.selected is None else (self.selected + 1) % count)
+        elif event.key == 'up':
+            self._show_suggestions(self.suggestions, ((self.selected or 0) - 1) % count)
+        elif event.key == 'tab':
+            self._set_text(self.suggestions[self.selected or 0]['name'])
+            self._show_suggestions(self.suggest_sats(self.last_text))
+        elif event.key == 'escape':
+            self._show_suggestions([])
+
+    def _on_click(self, event):
+        if event.inaxes is self.list_ax:
+            row = int(event.ydata)
+            if event.button == 1 and 0 <= row < len(self.suggestions):
+                self._track([self.suggestions[row]])
+        elif event.inaxes is self.box_ax:
+            self._show_suggestions(self.suggest_sats(self.box.text))
+        else:
+            self._show_suggestions([])
 
 
 class SatDataViz(object):
@@ -91,21 +301,22 @@ class SatDataViz(object):
         print()
         self.click_wait_s = 0.10
         self.data_dir = "tledata"
-        self.savedsats = None
-        self.curr_time = None
-        self.curr_date = None
-        self.home = None
-        self.latitude = None
-        self.longitude = None
-        self.location = None
-        self.friendly_location = None
-        self.elevation = None
+        self.savedsats = []
+        self.curr_time = 0.0
+        self.curr_date = datetime.now(timezone.utc)
+        self.home = ephem.Observer()
+        self.latitude = 0.0
+        self.longitude = 0.0
+        self.location = ''
+        self.friendly_location = ''
+        self.elevation = 0.0
         mkdir_checked(self.data_dir)
         # Config file defaults
         self.secs_per_step = 0
         self.default_location = "San Francisco, CA, USA"
         self.color_outline = "#808080"
         self.color_alpha = 0.75
+        self.color_tracked = "#ffbf00"
         self.user_agent = "Mozilla/5.0"
         self.window_size = [1700, 1000]
         self.update_pause_ms = 20
@@ -123,7 +334,7 @@ class SatDataViz(object):
     def _load_config(self, config_file=None):
         if not config_file:
             config_file = self.config_file
-        self.config = ConfigObj(config_file, encoding='UTF8')
+        self.config: Any = ConfigObj(config_file, encoding='UTF8')
         self.secs_per_step = self._verify_config_item(
             self.secs_per_step, 'secs_per_step', int)
         self.default_location = self._verify_config_item(
@@ -132,6 +343,8 @@ class SatDataViz(object):
             self.color_outline, 'color_outline', str)
         self.color_alpha = self._verify_config_item(
             self.color_alpha, 'color_alpha', float)
+        self.color_tracked = self._verify_config_item(
+            self.color_tracked, 'color_tracked', str)
         self.user_agent = self._verify_config_item(
             self.user_agent, 'user_agent', str)
         self.window_size = self._verify_config_item(
@@ -160,116 +373,79 @@ class SatDataViz(object):
         # self.config.unrepr = True
         self.config.write()
 
-    def readTLEfile(self, source):
-        ''' Get and read a TLE file (unzip if necessary) '''
-        source_name = source['name']
-        source_file = os.path.join(self.data_dir, sanitize_filename(source['file']))
-        source_url = source['url']
-        print('Querying TLE data source \"{}\" at {}'.format(source_name, source_url))
-        fallback_mode = False
-        new_etag = ''
-        try:
-            req = Request(source_url, headers={'User-Agent': self.user_agent})
-            response = urlopen(req)
-            headers = response.info()
-            new_etag = dequote(headers["ETag"])
-            new_size = int(headers["Content-Length"])
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as e:
-            print("Error: Failed to query url ({})".format(e))
-            fallback_mode = True
-        curr_size = 0
-        if os.path.isfile(source_file):
-            curr_size = os.path.getsize(source_file)
-            curr_modtime = time.ctime(os.path.getmtime(source_file))
-            print('Checking local TLE data {} ({}, {})'.format(
-                  source_file, curr_size, curr_modtime))
-        else:
-            if fallback_mode:
-                print('Cannot access current or cached TLE data for this site, skipping')
-                return None
-        if fallback_mode or (
-                source['etag'] == new_etag and curr_size == new_size):
-            print('Using existing TLE data')
-        else:
-            print('Retrieving TLE data')
-            try:
-                data = response.read()
-            except urllib.error.HTTPError as e:
-                print("Error: Failed to download data ({})".format(e))
-                print("Will use existing data if present")
-            else:
-                source['etag'] = new_etag
-                source['size'] = new_size
-            with open(source_file, 'wb') as f:
-                f.write(data)
-            print('{} updated'.format(source_file))
-        if source_file.lower().endswith('.zip'):
-            print('Unzipping {}...'.format(source_file))
-            zip_data = zipfile.ZipFile(source_file)
-            zip_data.extractall(path=self.data_dir)
-            source_file = os.path.join(self.data_dir, sanitize_filename(zip_data.namelist()[0]))
-            print('Extracted {}'.format(zip_data.namelist()))
-        temp_content = []
-        with open(source_file) as f:
-            for aline in f:
-                temp_content.append(aline.replace('\n', ''))
-            print(len(temp_content) // 3,
-                  'TLEs loaded from {}'.format(source_file))
-        return temp_content
+    def load_source(self, source):
+        ''' Get satellites from a data source, downloading only if the cache is stale '''
+        data_format = source.get('format', 'tle').lower()
+        if data_format not in PARSERS:
+            print("Error: unknown format '{}' (expected one of: {}), skipping".format(
+                data_format, ', '.join(sorted(PARSERS))))
+            return []
+        cache_file = os.path.join(self.data_dir, sanitize_filename(source['file']))
+        cached_sats = []
+        if os.path.isfile(cache_file):
+            with open(cache_file, 'rb') as f:
+                cached_sats = parse_data(f.read(), data_format)
+        if cached_sats:
+            cache_age = time.time() - os.path.getmtime(cache_file)
+            if 0 <= cache_age < CACHE_MAX_AGE_S:
+                print('Using recently checked data in {}'.format(cache_file))
+                return cached_sats
 
-    def process_tle_data(self):
-        ''' Process each TLE entry '''
-        self.savedsats = []
-        bodies_dedup = {}
-        tleSources = [s for s in self.config.sections if s.startswith('source ')]
-        for source_section in tleSources:
-            source = self.config[source_section]
+        print('Downloading {}'.format(source['url']))
+        server_replied = True
+        try:
+            req = Request(source['url'], headers={'User-Agent': self.user_agent})
+            with urlopen(req, timeout=DOWNLOAD_TIMEOUT_S) as response:
+                data = response.read()
+        except urllib.error.HTTPError as e:
+            print("Error: Failed to download data ({})".format(e))
+        except (OSError, http.client.HTTPException) as e:
+            print("Error: Failed to reach site ({})".format(e))
+            server_replied = False
+        else:
+            # Dead sites can return a web page, so only cache data that parses
+            sats = parse_data(data, data_format)
+            if sats:
+                temp_file = cache_file + '.tmp'
+                with open(temp_file, 'wb') as f:
+                    f.write(data)
+                os.replace(temp_file, cache_file)
+                return sats
+            print("Error: Download contains no usable {} data".format(data_format))
+
+        if not cached_sats:
+            print('No cached data for this source, skipping')
+            return []
+        print('Using existing data in {}'.format(cache_file))
+        if server_replied:
+            os.utime(cache_file)  # Don't ask again until the cache is stale
+        return cached_sats
+
+    def process_sources(self):
+        ''' Load every source, merging objects that appear in more than one '''
+        sats_by_number = {}
+        for section in self.config.sections:
+            if not section.startswith('source '):
+                continue
+            source = self.config[section]
             print("Processing {}".format(source['name']))
-            temp_content = self.readTLEfile(source=source)
-            if temp_content:
-                i_name = 0
-                while 3 * i_name + 2 <= len(temp_content):
-                    rawTLEname = temp_content[3 * i_name + 0]
-                    rawTLEdat1 = temp_content[3 * i_name + 1]
-                    rawTLEdat2 = temp_content[3 * i_name + 2]
-                    partsTLEdat1 = rawTLEdat1.split()
-                    try:
-                        body = ephem.readtle(rawTLEname, rawTLEdat1, rawTLEdat2)
-                    except ValueError:
-                        print("Error: line does not conform to tle format")
-                        print("       " + rawTLEname)
-                        print("       " + rawTLEdat1)
-                        print("       " + rawTLEdat2)
-                        print()
-                    else:
-                        number = partsTLEdat1[1]
-                        designator = partsTLEdat1[2]
-                        (body_namepart, body_datapart) = body.writedb().split(',', 1)
-                        new_sat = {
-                            'name': body.name,
-                            'number': number,
-                            'designator': designator,
-                            'source_num': source_section.split(' ', 1)[1],
-                            'source_name': source['name'],
-                            'color': source['color'],
-                            'body': body,
-                            'picked': False,
-                        }
-                        # # Handling specially selected objects
-                        # if new_sat['name'] == 'TIANGONG 1':
-                        #     new_sat['color'] = '#FFFF00'
-                        #     print(new_sat)
-                        if body_datapart in bodies_dedup:
-                            sat_index = bodies_dedup[body_datapart]
-                            self.savedsats[sat_index] = new_sat
-                            # print("Updated idx {} for '{}'".format(sat_index, body_namepart))
-                            print("Updated entry for '{}'".format(body_namepart))
-                        else:
-                            self.savedsats.append(new_sat)
-                            sat_index = len(self.savedsats) - 1
-                            bodies_dedup[body_datapart] = sat_index
-                    i_name += 1
+            sats = self.load_source(source)
+            for sat in sats:
+                sat.update({
+                    'source_num': section.split(' ', 1)[1],
+                    'source_name': source['name'],
+                    'color': source['color'],
+                    'picked': False,
+                })
+                # Later sources set the color and label; the newest elements set the position
+                previous = sats_by_number.get(sat['number'])
+                if previous and previous['body']._epoch > sat['body']._epoch:
+                    sat['body'] = previous['body']
+                sats_by_number[sat['number']] = sat
+            print('{} satellites loaded'.format(len(sats)))
             print()
+        self.savedsats = list(sats_by_number.values())
+        print('{} unique satellites'.format(len(self.savedsats)))
 
     def _parse_coords(self, coords):
         coord_parts = [s.strip() for s in coords.split(',')]
@@ -278,8 +454,12 @@ class SatDataViz(object):
         if 2 <= len(coord_parts) <= 3:
             for idx, part in enumerate(coord_parts):
                 try:
-                    if part[-1].upper() in list('SW'):
-                        part = '-' + part
+                    # PyEphem only accepts signed values, not compass directions
+                    direction = part[-1:].upper()
+                    if idx < 2 and direction in ('NS', 'EW')[idx] and direction:
+                        part = part[:-1].strip()
+                        if direction in 'SW':
+                            part = '-' + part
                     if idx == 0:
                         test_ephem.lat = str(part)  # pylint: disable=assigning-non-slot
                     elif idx == 1:
@@ -292,6 +472,51 @@ class SatDataViz(object):
         if len(coord_parts) == 2:
             coord_parts_parsed.append(0.0)  # Default elevation
         return coord_parts_parsed
+
+    def find_place(self, name):
+        ''' Get the full name and coordinates of a place, looking it up only once '''
+        cache_file = os.path.join(self.data_dir, 'places.json')
+        try:
+            with open(cache_file, encoding='utf-8') as f:
+                places = json.load(f)
+        except (OSError, ValueError):
+            places = {}
+        key = ' '.join(name.split()).casefold()
+        if key in places:
+            return places[key]
+
+        print('Looking up "{}"'.format(name))
+        query = urllib.parse.urlencode({'name': name, 'count': 5})
+        try:
+            req = Request(GEOCODING_URL + '?' + query, headers={'User-Agent': self.user_agent})
+            with urlopen(req, timeout=GEOCODING_TIMEOUT_S) as response:
+                results = json.load(response).get('results', [])
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            print("Error: Failed to look up location ({})".format(e))
+            print("You can enter coordinates instead")
+            return None
+        if not results:
+            print('Location not found: "{}" (try a city name, or enter coordinates)'.format(name))
+            return None
+
+        def full_name(result):
+            parts = [result.get(field) for field in ('name', 'admin1', 'country')]
+            return ', '.join(part for part in parts if part)
+
+        best = results[0]
+        place = {
+            'name': full_name(best),
+            'latitude': best['latitude'],
+            'longitude': best['longitude'],
+            'elevation': best.get('elevation') or 0.0,
+        }
+        others = [other for other in dict.fromkeys(map(full_name, results)) if other != place['name']]
+        if others:
+            print('Using "{}". Other matches: {}'.format(place['name'], '; '.join(others)))
+        places[key] = place
+        with open(cache_file, 'w', encoding='utf-8') as f:
+            json.dump(places, f, indent=2)
+        return place
 
     def get_location(self, given_location=None):
         ''' Get user location based on input '''
@@ -321,34 +546,15 @@ class SatDataViz(object):
                 self.friendly_location = "coordinates"
                 break
             else:
-                gloc = geocoder.google(location_keyword, key=SECRET_API_KEY)
-                print(location_keyword, gloc.status)
-                if gloc.status != 'OK':
-                    print('Location not found: "{}"'.format(location_keyword))
-                    location_keyword = None
-                else:
-                    self.location = gloc.address
-                    if SECRET_API_KEY == '':
-                        print("No API key - using default elevation {}m".format(DEFAULT_ELEVATION))
-                        self.elevation = DEFAULT_ELEVATION
-                    else:
-                        for _ in range(MAX_RETRIES):
-                            self.elevation = geocoder.elevation(gloc.latlng, key=SECRET_API_KEY).meters
-                            if self.elevation is not None:
-                                break
-                            time.sleep(RETRY_DELAY)
-                        else:
-                            print("Retries exceeded - using default elevation {}m".format(DEFAULT_ELEVATION))
-                            self.elevation = DEFAULT_ELEVATION
-
-                    (self.latitude, self.longitude) = gloc.latlng
-                    # (self.latitude, self.longitude) = (gloc.lat, gloc.lng)
-                    self.friendly_location = u"{}".format(self.location)
-                    # print(gloc.json)
-                    print()
+                place = self.find_place(location_keyword)
+                if place:
+                    self.location = location_keyword
+                    self.latitude = place['latitude']
+                    self.longitude = place['longitude']
+                    self.elevation = place['elevation']
+                    self.friendly_location = place['name']
                     break
         self.config['main']['default_location'] = self.location
-        print(self.elevation)
         self.home.elevation = self.elevation  # meters
         self.home.lat = str(self.latitude)  # +N
         self.home.lon = str(self.longitude)  # +E
@@ -361,6 +567,36 @@ class SatDataViz(object):
             self.home.elevation)
         print("Location: {}".format(self.friendly_location))
         print()
+
+    def find_sats(self, text):
+        ''' Find satellites by exact name, number or designator, else by partial name '''
+        text = text.strip().casefold()
+        if not text:
+            return []
+        number = format_catalog_number(text)
+        exact = [s for s in self.savedsats
+                 if text in (s['name'].casefold(), s['designator'].casefold())
+                 or number == s['number'].casefold()]
+        return exact or [s for s in self.savedsats if text in s['name'].casefold()]
+
+    def suggest_sats(self, text):
+        ''' Get the best few matches for partially typed text '''
+        text = text.strip().casefold()
+        if not text:
+            return []
+        ranked = []
+        for idx, sat in enumerate(self.savedsats):
+            name = sat['name'].casefold()
+            if name.startswith(text):
+                rank = 0
+            elif sat['number'].lstrip('0').startswith(text) or sat['designator'].casefold().startswith(text):
+                rank = 1
+            elif text in name:
+                rank = 2
+            else:
+                continue
+            ranked.append((rank, name, idx))
+        return [self.savedsats[idx] for _, _, idx in heapq.nsmallest(MAX_SUGGESTIONS, ranked)]
 
     def plot_sats(self):
         warnings.filterwarnings(
@@ -376,9 +612,10 @@ class SatDataViz(object):
             int(self.window_size[1]) / float(DPI))
         # mng = self.plt.get_current_fig_manager()
         # mng.resize(1600,900)
-        fig.canvas.set_window_title(self.win_label)
+        if fig.canvas.manager:
+            fig.canvas.manager.set_window_title(self.win_label)
         self.curr_time = time.time()
-        self.curr_date = datetime.utcnow()
+        self.curr_date = datetime.now(timezone.utc)
         errored_sats = set()
         picked_sats = []
         plotted_sats = []
@@ -401,16 +638,17 @@ class SatDataViz(object):
                 return
             self.curr_time = time.time()
             update_lock.acquire(True)
-            for plot_idx in event.ind:
-                satdata = plotted_sats[plot_idx]
-                # print(satdata['name'], "plot_idx=", satdata['plot_idx'])
-                if satdata['picked']:
-                    satdata['picked'] = False
-                    if satdata in picked_sats:
-                        picked_sats.remove(satdata)
-                else:
-                    satdata['picked'] = True
-                    picked_sats.append(satdata)
+            # Several markers can be under the cursor, so use the nearest one
+            points = event.artist.get_offset_transform().transform(event.artist.get_offsets()[event.ind])
+            distances = np.hypot(points[:, 0] - event.mouseevent.x, points[:, 1] - event.mouseevent.y)
+            satdata = plotted_sats[event.ind[np.argmin(distances)]]
+            if satdata['picked']:
+                satdata['picked'] = False
+                if satdata in picked_sats:
+                    picked_sats.remove(satdata)
+            else:
+                satdata['picked'] = True
+                picked_sats.append(satdata)
             update_lock.release()
             # print("Picked  out", time.time(), event.mouseevent)
         fig.canvas.mpl_connect('pick_event', onpick)
@@ -432,6 +670,19 @@ class SatDataViz(object):
             update_lock.release()
         fig.canvas.mpl_connect('button_press_event', onclick)
 
+        def track_sats(sats):
+            with update_lock:
+                added = [s for s in sats if not s['picked']]
+                for satdata in added:
+                    satdata['picked'] = True
+                    picked_sats.append(satdata)
+            return len(added)
+        # Keep a reference, since matplotlib only holds weak ones to the handlers
+        self.search_box = SatSearchBox(fig, self.find_sats, self.suggest_sats, track_sats)
+
+        labels_ax = fig.add_axes((0.595, 0.03, 0.12, 0.035), frameon=False)
+        labels_check = CheckButtons(labels_ax, ['Show labels'], [True])
+
         while True:
             if close_event.is_set():
                 self.plt.close(fig)
@@ -441,7 +692,7 @@ class SatDataViz(object):
             if self.secs_per_step:
                 self.curr_date += timedelta(seconds=self.secs_per_step)
             else:
-                self.curr_date = datetime.utcnow()
+                self.curr_date = datetime.now(timezone.utc)
             self.home.date = self.curr_date
             theta_plot = []
             radius_plot = []
@@ -451,6 +702,7 @@ class SatDataViz(object):
             plotted_sats = []
             for satdata in self.savedsats:  # for each satellite in the savedsats list
                 satdata['plot_idx'] = None
+                satdata['has_position'] = False
                 try:
                     satdata['body'].compute(self.home)
                     alt = satdata['body'].alt
@@ -463,14 +715,12 @@ class SatDataViz(object):
                         print("Cannot compute position for {} {} {} - has it deorbited?".format(
                             satdata['name'], satdata['number'], satdata['designator']))
                 else:
+                    satdata['has_position'] = True
                     if math.degrees(alt) > 0.0:
                         satdata['plot_idx'] = plot_idx
                         radius_plot.append(math.cos(satdata['body'].alt))
                         theta_plot.append(satdata['body'].az)
-                        if satdata['picked']:
-                            colors.append("#000000")
-                        else:
-                            colors.append(satdata['color'])
+                        colors.append(satdata['color'])
                         if satdata['picked']:
                             noted_sats.append(satdata)  # Finalized data here
                         plotted_sats.append(satdata)
@@ -481,21 +731,15 @@ class SatDataViz(object):
                 self.plt.subplots_adjust(left=0.05, right=0.6)
             ax.cla()  # a bit less heavy than self.plt.cla()?
 
-            # ax2 = self.plt.axes([0.1, 0.05, 0.5, 0.075])  #([0.81, 0.05, 0.1, 0.075])
-            # #mpl.widgets.Button(ax2, "aButton")
-
-            # def submit(text):
-            #     print(text)
-
-            # text_box = mpl.widgets.TextBox(ax2, 'textbox', initial="some text")
-            # text_box.on_submit(submit)
-
-            marker = mpl.markers.MarkerStyle(marker='o', fillstyle='full')
+            marker = MarkerStyle(marker='o', fillstyle='full')
             # Note: you can't currently pass multiple marker styles in an array
             ax.scatter(theta_plot, radius_plot, marker=marker,
                        picker=1,  # This sets the tolerance for clicking on a point
                        c=colors, edgecolors=self.color_outline, alpha=self.color_alpha,
+                       clip_on=False,  # Don't cut off markers at the horizon
                        )
+            self.mark_tracked_sats(
+                ax=ax, tracked_sats=noted_sats, show_labels=labels_check.get_status()[0])
             title_locn = self.friendly_location
             title_date = "{}.{:02d} UTC".format(
                 self.curr_date.strftime('%Y-%m-%d %H:%M:%S'),
@@ -507,58 +751,79 @@ class SatDataViz(object):
             ax.set_theta_direction(-1)  # clockwise
             ax.set_rmax(1.0)
             ax.grid(True)
+            ax.set_xticks(np.arange(8) * np.pi / 4.0)
             ax.xaxis.set_ticklabels(['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'])
             ax.yaxis.set_ticklabels([])  # hide radial tick labels
             self.notate_sat_data(ax=ax, noted_sats=picked_sats)
             update_lock.release()
             try:
                 self.plt.pause(self.update_pause_ms / 1000.0)
+                # pause() would otherwise bring the window to the front on every frame
+                self.plt.rcParams['figure.raise_window'] = False
             except Exception as e:  # pylint: disable=broad-except
                 # Ignore this specific tkinter error on close (intrinsic to pyplot)
-                if not(repr(e).startswith("TclError")
-                       and str(e).startswith("can't invoke \"update\" command:")  # noqa: W503
-                       ):
+                is_close_error = (
+                    repr(e).startswith("TclError")
+                    and str(e).startswith("can't invoke \"update\" command:"))
+                if not is_close_error:
                     raise e
                 break
 
-    def notate_sat_data(self, ax, noted_sats):
-        notes = ["Tracking list:\n"]
-        for satdata in noted_sats:
-            notes.append(
-                '[{:s}] "{:s}" [{:s}/{:s}] (alt={:0.2f} az={:0.2f}) (ra={:0.2f} dec={:0.2f})'.format(
-                    satdata['source_num'],
-                    satdata['name'],
-                    satdata['number'],
-                    satdata['designator'],
-                    math.degrees(satdata['body'].alt),
-                    math.degrees(satdata['body'].az),
-                    math.degrees(satdata['body'].ra),
-                    math.degrees(satdata['body'].dec),
-                )
+    def mark_tracked_sats(self, ax, tracked_sats, show_labels=True):
+        ''' Draw stars over the tracked satellites that are overhead '''
+        if not tracked_sats:
+            return
+        thetas = [float(s['body'].az) for s in tracked_sats]
+        radii = [math.cos(s['body'].alt) for s in tracked_sats]
+        # No picker here: clicks go to the regular markers underneath
+        ax.scatter(thetas, radii, marker='*', s=300, zorder=3,
+                   c=self.color_tracked, edgecolors='black', clip_on=False)
+        if not show_labels:
+            return
+        for satdata, theta, radius in zip(tracked_sats, thetas, radii):
+            in_east = theta < math.pi  # Keep labels inside the plot
+            ax.annotate(
+                satdata['name'],
+                xy=(theta, radius),
+                xytext=(-12 if in_east else 12, 0),
+                textcoords='offset points',
+                horizontalalignment='right' if in_east else 'left',
+                verticalalignment='center',
+                fontweight='bold',
+                bbox={'boxstyle': 'round,pad=0.2', 'facecolor': 'white', 'alpha': 0.8, 'edgecolor': 'none'},
+                zorder=4,
             )
-        if len(notes) <= 1:
-            notes.append("(none)")
+
+    def notate_sat_data(self, ax, noted_sats):
+        row = '{:<3.3} {:<25.25} {:<10} {:<9.9} {:<11.11} {:>6} {:>6} {:>6} {:>6} {:>5}'
+        notes = ['Tracking list:', '']
+        if noted_sats:
+            notes.append(row.format('Src', 'Name', 'Look', 'Number', 'Designator', 'Alt', 'Az', 'RA', 'Dec', 'Age'))
+        else:
+            notes.append('(none)')
+        for satdata in noted_sats:
+            # PyEphem can leave bogus values behind when it can't compute a position
+            if satdata['has_position']:
+                body = satdata['body']
+                angles = [math.degrees(angle) for angle in (body.alt, body.az, body.ra, body.dec)]
+                look = friendly_position(*angles[:2])
+                position = ['{:.2f}'.format(angle) for angle in angles]
+            else:
+                look = 'n/a'
+                position = ['n/a'] * 4
+            notes.append(row.format(
+                satdata['source_num'], satdata['name'], look,
+                satdata['number'], satdata['designator'], *position,
+                friendly_age(self.home.date - satdata['body']._epoch)))
         ax.annotate(
             '\n'.join(notes),
             xy=(0.0, 0.0),  # theta, radius
-            xytext=(math.pi / 2.0, 1.25),    # fraction, fraction
+            xytext=(math.pi / 2.0, 1.15),    # fraction, fraction
             horizontalalignment='left',
             verticalalignment='center',
+            family='monospace',
+            fontsize=8,
         )
-
-    def get_api_key(self):
-        global SECRET_API_KEY
-        if 'GOOGLE_API_KEY' in os.environ and os.environ['GOOGLE_API_KEY']:
-            print(os.environ['GOOGLE_API_KEY'])
-            SECRET_API_KEY = os.environ['GOOGLE_API_KEY']
-        else:
-            if SECRET_API_KEY == '':
-                default_text = '<not set>'
-            else:
-                default_text = '<secret>'
-            new_key = getpass.getpass("Enter Google Maps Geocoding API key [{}]: ".format(default_text))
-            if new_key != '':
-                SECRET_API_KEY = new_key
 
 
 if __name__ == "__main__":
@@ -570,9 +835,8 @@ if __name__ == "__main__":
         location_arg = sys.argv[1]
 
     sdv = SatDataViz()
-    sdv.get_api_key()
     sdv.get_location(given_location=location_arg)
-    sdv.process_tle_data()
+    sdv.process_sources()
     sdv.save_config()
     sdv.plot_sats()
 

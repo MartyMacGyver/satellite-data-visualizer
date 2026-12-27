@@ -4,7 +4,7 @@
     Satellite Data Visualizer for Python
     ---------------------------------------------------------------------------
 
-    Copyright (c) 2015-2022 Martin F. Falatic
+    Copyright (c) 2015-2026 Martin F. Falatic
 
     Licensed under the Apache License, Version 2.0 (the "License");
     you may not use this file except in compliance with the License.
@@ -47,14 +47,16 @@ import urllib.parse
 import warnings
 import zipfile
 from datetime import datetime, timedelta, timezone
+from typing import Any
 from urllib.request import Request, urlopen
 
 import ephem
 import matplotlib as mpl
 import matplotlib.pyplot
-import matplotlib.widgets
 import numpy as np
 from configobj import ConfigObj
+from matplotlib.markers import MarkerStyle
+from matplotlib.widgets import CheckButtons, TextBox
 
 GEOCODING_URL = 'https://geocoding-api.open-meteo.com/v1/search'
 GEOCODING_TIMEOUT_S = 15
@@ -153,7 +155,6 @@ def parse_gp_csv(text):
             body._decay = float(row['MEAN_MOTION_DOT'])
             body._drag = float(row['BSTAR'])
             body._orbit = int(row['REV_AT_EPOCH'])
-            body.catalog_number = int(row['NORAD_CAT_ID'])
             sats.append({
                 'name': body.name,
                 'number': format_catalog_number(row['NORAD_CAT_ID']),
@@ -195,13 +196,13 @@ class SatSearchBox(object):
         self.selected = None
         self.last_text = ''
 
-        self.box_ax = fig.add_axes([self.LEFT, self.BOTTOM, self.WIDTH, self.HEIGHT])
-        self.box = mpl.widgets.TextBox(self.box_ax, 'Find satellite: ')
+        self.box_ax = fig.add_axes((self.LEFT, self.BOTTOM, self.WIDTH, self.HEIGHT))
+        self.box = TextBox(self.box_ax, 'Find satellite: ')
         self.status = self.box_ax.text(
             0.0, -0.25, 'Name or catalog number, then Enter',
             transform=self.box_ax.transAxes, verticalalignment='top')
         self.list_ax = fig.add_axes(
-            [self.LEFT, self.BOTTOM - self.ROW_HEIGHT, self.WIDTH, self.ROW_HEIGHT],
+            (self.LEFT, self.BOTTOM - self.ROW_HEIGHT, self.WIDTH, self.ROW_HEIGHT),
             zorder=10, visible=False, xticks=[], yticks=[])
 
         # Connected after the TextBox's own handlers, so these run second
@@ -300,15 +301,15 @@ class SatDataViz(object):
         print()
         self.click_wait_s = 0.10
         self.data_dir = "tledata"
-        self.savedsats = None
-        self.curr_time = None
-        self.curr_date = None
-        self.home = None
-        self.latitude = None
-        self.longitude = None
-        self.location = None
-        self.friendly_location = None
-        self.elevation = None
+        self.savedsats = []
+        self.curr_time = 0.0
+        self.curr_date = datetime.now(timezone.utc)
+        self.home = ephem.Observer()
+        self.latitude = 0.0
+        self.longitude = 0.0
+        self.location = ''
+        self.friendly_location = ''
+        self.elevation = 0.0
         mkdir_checked(self.data_dir)
         # Config file defaults
         self.secs_per_step = 0
@@ -333,7 +334,7 @@ class SatDataViz(object):
     def _load_config(self, config_file=None):
         if not config_file:
             config_file = self.config_file
-        self.config = ConfigObj(config_file, encoding='UTF8')
+        self.config: Any = ConfigObj(config_file, encoding='UTF8')
         self.secs_per_step = self._verify_config_item(
             self.secs_per_step, 'secs_per_step', int)
         self.default_location = self._verify_config_item(
@@ -611,7 +612,8 @@ class SatDataViz(object):
             int(self.window_size[1]) / float(DPI))
         # mng = self.plt.get_current_fig_manager()
         # mng.resize(1600,900)
-        fig.canvas.manager.set_window_title(self.win_label)
+        if fig.canvas.manager:
+            fig.canvas.manager.set_window_title(self.win_label)
         self.curr_time = time.time()
         self.curr_date = datetime.now(timezone.utc)
         errored_sats = set()
@@ -676,10 +678,10 @@ class SatDataViz(object):
                     picked_sats.append(satdata)
             return len(added)
         # Keep a reference, since matplotlib only holds weak ones to the handlers
-        search_box = SatSearchBox(fig, self.find_sats, self.suggest_sats, track_sats)  # noqa: F841
+        self.search_box = SatSearchBox(fig, self.find_sats, self.suggest_sats, track_sats)
 
-        labels_ax = fig.add_axes([0.595, 0.03, 0.12, 0.035], frameon=False)
-        labels_check = mpl.widgets.CheckButtons(labels_ax, ['Show labels'], [True])
+        labels_ax = fig.add_axes((0.595, 0.03, 0.12, 0.035), frameon=False)
+        labels_check = CheckButtons(labels_ax, ['Show labels'], [True])
 
         while True:
             if close_event.is_set():
@@ -729,7 +731,7 @@ class SatDataViz(object):
                 self.plt.subplots_adjust(left=0.05, right=0.6)
             ax.cla()  # a bit less heavy than self.plt.cla()?
 
-            marker = mpl.markers.MarkerStyle(marker='o', fillstyle='full')
+            marker = MarkerStyle(marker='o', fillstyle='full')
             # Note: you can't currently pass multiple marker styles in an array
             ax.scatter(theta_plot, radius_plot, marker=marker,
                        picker=1,  # This sets the tolerance for clicking on a point
@@ -758,9 +760,10 @@ class SatDataViz(object):
                 self.plt.pause(self.update_pause_ms / 1000.0)
             except Exception as e:  # pylint: disable=broad-except
                 # Ignore this specific tkinter error on close (intrinsic to pyplot)
-                if not(repr(e).startswith("TclError")
-                       and str(e).startswith("can't invoke \"update\" command:")  # noqa: W503
-                       ):
+                is_close_error = (
+                    repr(e).startswith("TclError")
+                    and str(e).startswith("can't invoke \"update\" command:"))
+                if not is_close_error:
                     raise e
                 break
 

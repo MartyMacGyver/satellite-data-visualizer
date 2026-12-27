@@ -57,6 +57,7 @@ import matplotlib as mpl
 import matplotlib.pyplot
 import numpy as np
 from configobj import ConfigObj
+from matplotlib.colors import to_rgb
 from matplotlib.markers import MarkerStyle
 from matplotlib.widgets import CheckButtons, RadioButtons, TextBox
 
@@ -118,6 +119,12 @@ def friendly_age(days):
     if abs(days) < 365:
         return '{:.0f}d'.format(days)
     return '{:.1f}y'.format(days / 365.25)
+
+
+def contrasting_color(color):
+    ''' Choose black or white, whichever shows up better on a color '''
+    red, green, blue = to_rgb(color)
+    return 'black' if 0.299 * red + 0.587 * green + 0.114 * blue > 0.5 else 'white'
 
 
 def parse_tle(text):
@@ -319,6 +326,7 @@ class SatDataViz(object):
         self.click_wait_s = 0.10
         self.data_dir = "tledata"
         self.savedsats = []
+        self.sources = []
         self.search_box: Any = None
         self.site_buttons: Any = None
         self.list_text = None  # The tracking list as last drawn, and the satellites in it
@@ -444,6 +452,7 @@ class SatDataViz(object):
 
     def process_sources(self):
         ''' Load every source, merging objects that appear in more than one '''
+        self.sources = []
         sats_by_number = {}
         for section in self.config.sections:
             if not section.startswith('source '):
@@ -451,18 +460,34 @@ class SatDataViz(object):
             source = self.config[section]
             print("Processing {}".format(source['name']))
             sats = self.load_source(source)
+            source_num = section.split(' ', 1)[1]
+            self.sources.append({
+                'num': source_num,
+                'name': source['name'],
+                'color': source['color'],
+                'count': len(sats),
+            })
             for sat in sats:
-                sat.update({
-                    'source_num': section.split(' ', 1)[1],
-                    'source_name': source['name'],
+                # What to show for the satellite when this is its last visible source
+                listing = {
+                    'source_num': source_num,
+                    'name': sat['name'],
+                    'designator': sat['designator'],
                     'color': source['color'],
+                }
+                known = sats_by_number.setdefault(sat['number'], {
+                    'number': sat['number'],
+                    'body': sat['body'],
+                    'listings': {},
                     'picked': False,
+                    'hidden': False,
+                    'has_position': False,
                 })
-                # Later sources set the color and label; the newest elements set the position
-                previous = sats_by_number.get(sat['number'])
-                if previous and previous['body']._epoch > sat['body']._epoch:
-                    sat['body'] = previous['body']
-                sats_by_number[sat['number']] = sat
+                known['listings'][source_num] = listing
+                known.update(listing)
+                # The newest elements set the position, whichever source they're from
+                if sat['body']._epoch >= known['body']._epoch:
+                    known['body'] = sat['body']
             print('{} satellites loaded'.format(len(sats)))
             print()
         self.savedsats = list(sats_by_number.values())
@@ -589,6 +614,13 @@ class SatDataViz(object):
         print("Location: {}".format(self.friendly_location))
         print()
 
+    def show_sources(self, source_nums):
+        ''' Hide satellites that aren't in any of the given sources '''
+        for sat in self.savedsats:
+            visible = [listing for num, listing in sat['listings'].items() if num in source_nums]
+            sat['hidden'] = not visible
+            sat.update((visible or list(sat['listings'].values()))[-1])
+
     def find_sats(self, text):
         ''' Find satellites by exact name, number or designator, else by partial name '''
         text = text.strip().casefold()
@@ -705,6 +737,21 @@ class SatDataViz(object):
         labels_ax = fig.add_axes((0.595, 0.03, 0.12, 0.035), frameon=False)
         labels_check = CheckButtons(labels_ax, ['Show labels'], [True])
 
+        sources_height = 0.024 * len(self.sources)
+        sources_ax = fig.add_axes((0.6, 0.075, 0.18, sources_height), frameon=False)
+        sources_ax.set_title('Data sources:', loc='left', fontsize='medium')
+        sources_check = CheckButtons(
+            sources_ax,
+            ['{name} ({count})'.format(**source) for source in self.sources],
+            [True] * len(self.sources),
+            frame_props={'s': 90, 'facecolor': [source['color'] for source in self.sources], 'edgecolor': 'black'},
+            check_props={'s': 45, 'facecolor': [contrasting_color(source['color']) for source in self.sources]})
+
+        def onsources(_):
+            shown = zip(self.sources, sources_check.get_status())
+            self.show_sources({source['num'] for source, checked in shown if checked})
+        sources_check.on_clicked(onsources)
+
         sites_ax = fig.add_axes((0.8, 0.02, 0.12, 0.09), frameon=False)
         sites_ax.set_title('Open satellites in:', loc='left', fontsize='medium')
         self.site_buttons = RadioButtons(sites_ax, list(SATELLITE_SITES))
@@ -729,6 +776,8 @@ class SatDataViz(object):
             for satdata in self.savedsats:  # for each satellite in the savedsats list
                 satdata['plot_idx'] = None
                 satdata['has_position'] = False
+                if satdata['hidden'] and not satdata['picked']:
+                    continue
                 try:
                     satdata['body'].compute(self.home)
                     alt = satdata['body'].alt

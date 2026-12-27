@@ -41,6 +41,12 @@ Enter a location (in quotes on the command line, or at the prompt):
 * or the name of a city or town, e.g., "Seattle" or "Paris, TX, USA" (not a street address or landmark)
   * Elevation is automatically looked up for place name entries
 
+Choosing data sources:
+
+* Use the checkboxes at the bottom right to show or hide each data source. Their colors match the dots on the plot.
+* A satellite in several sources stays visible while any of them is shown, using the color of the last one shown
+* Tracked satellites and search results include hidden data sources
+
 Tracking satellites:
 
 * Tracked satellites are shown as stars, with labels you can turn off using "Show labels"
@@ -97,6 +103,5 @@ Place names are looked up using [Open-Meteo](https://open-meteo.com/) (CC BY 4.0
 
 Things for the future:
 
-* Choose which of the configured data sources to show while the app is running
 * Set each data source's color with a color picker
 * Possibly keep tracked satellite labels from overlapping, if it stays simple in congested spots

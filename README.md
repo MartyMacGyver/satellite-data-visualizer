@@ -1,16 +1,16 @@
 # Satellite Data Visualizer for Python
 
-A Python 3.6+ tool for visualizing satellite positions from GP (general perturbations) orbital data, in CSV or TLE (two-line element set) format, using matplotlib and your choice of graphical backends (Tcl/Tk by default).
+A Python 3.11+ tool for visualizing satellite positions from GP (general perturbations) orbital data, in CSV or TLE (two-line element set) format, using matplotlib and your choice of graphical backends (Tcl/Tk by default).
 
-![Sample screenshot](/docs/screenshot.jpg?raw=true)
+![Sample screenshot](/docs/screenshot.png?raw=true)
 
 More about [GP data formats](https://celestrak.org/NORAD/documentation/gp-data-formats.php) and [TLE data](https://en.wikipedia.org/wiki/Two-line_element_set)
 
-Note: This is developed and tested using Python 3.6 on Windows and cross-tested using Python 3.6 on OS X, but as long as the same libraries are available in your OS this should work there as well.
+Note: This is tested using Python 3.15 on Windows and should work with Python 3.11 or later. Earlier versions were also tested on OS X, and as long as the same libraries are available in your OS this should work there as well.
 
 ## Installation
 
-Install Python 3.6 or later
+Install Python 3.11 or later
 
 Optional: [use `venv` to create a workspace](https://docs.python.org/3/library/venv.html) (it's a nice, clean way to manage application-specific dependencies)
 
@@ -24,7 +24,7 @@ Select a backend: This application initially uses the Tcl/Tk ('TkAgg') backend t
 OS X note: If you see `"urllib.error.URLError: <urlopen error [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed"`, this is [a known issue](https://stackoverflow.com/a/42098127/760905). To fix it:
 
 * Open the Finder
-* Go to `Applications` -> `Python 3.7` (or later)
+* Go to `Applications` -> `Python 3.15` (or the version you installed)
 * Run `Install Certificates.command`
 
 ## Usage

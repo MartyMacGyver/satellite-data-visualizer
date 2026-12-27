@@ -64,6 +64,8 @@ CACHE_MAX_AGE_S = 2 * 60 * 60
 DOWNLOAD_TIMEOUT_S = 60
 MAX_SEARCH_MATCHES = 20  # More than this would overflow the tracking list
 MAX_SUGGESTIONS = 8
+COMPASS_POINTS = ('N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE',
+                  'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW')
 
 
 def mkdir_checked(path):
@@ -82,6 +84,12 @@ def sanitize_filename(name):
 def format_catalog_number(number):
     ''' Normalize so the same object matches across TLE and GP sources '''
     return number.strip().zfill(5)
+
+
+def friendly_position(alt, az):
+    ''' Describe where to look, given degrees, e.g., "78.2\N{DEGREE SIGN} NNW" '''
+    point = COMPASS_POINTS[round(az / 22.5) % len(COMPASS_POINTS)]
+    return '{:.1f}\N{DEGREE SIGN} {}'.format(alt, point)
 
 
 def parse_tle(text):
@@ -772,22 +780,25 @@ class SatDataViz(object):
             )
 
     def notate_sat_data(self, ax, noted_sats):
-        row = '{:<3.3} {:<25.25} {:<9.9} {:<11.11} {:>6} {:>6} {:>6} {:>6}'
+        row = '{:<3.3} {:<25.25} {:<10} {:<9.9} {:<11.11} {:>6} {:>6} {:>6} {:>6}'
         notes = ['Tracking list:', '']
         if noted_sats:
-            notes.append(row.format('Src', 'Name', 'Number', 'Designator', 'Alt', 'Az', 'RA', 'Dec'))
+            notes.append(row.format('Src', 'Name', 'Look', 'Number', 'Designator', 'Alt', 'Az', 'RA', 'Dec'))
         else:
             notes.append('(none)')
         for satdata in noted_sats:
             # PyEphem can leave bogus values behind when it can't compute a position
             if satdata['has_position']:
                 body = satdata['body']
-                position = ['{:.2f}'.format(math.degrees(angle))
-                            for angle in (body.alt, body.az, body.ra, body.dec)]
+                angles = [math.degrees(angle) for angle in (body.alt, body.az, body.ra, body.dec)]
+                look = friendly_position(*angles[:2])
+                position = ['{:.2f}'.format(angle) for angle in angles]
             else:
+                look = 'n/a'
                 position = ['n/a'] * 4
             notes.append(row.format(
-                satdata['source_num'], satdata['name'], satdata['number'], satdata['designator'], *position))
+                satdata['source_num'], satdata['name'], look,
+                satdata['number'], satdata['designator'], *position))
         ax.annotate(
             '\n'.join(notes),
             xy=(0.0, 0.0),  # theta, radius

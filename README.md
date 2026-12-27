@@ -48,6 +48,7 @@ Tracking satellites:
     - Suggestions appear as you type: click one, or use the up/down arrows and Enter. Tab completes the name.
     - Without a suggestion selected, Enter adds every match, up to 20
   - Right-click an empty area to clear the list
+  - The "Look" column shows where to look: degrees above the horizon and compass direction, e.g., "78.2° NNW"
 
 Interesting locations (elevations for coordinate pairs are up to the user):
   - 90:00:00.0N,   0:00:00.0W = Geographic North Pole

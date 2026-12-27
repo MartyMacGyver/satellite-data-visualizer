@@ -101,9 +101,11 @@ def format_catalog_number(number):
 
 
 def is_placeholder_number(number):
-    ''' Check for numbers that observers make up for objects they can't identify '''
-    # The official catalog went from 69999 to 100000
-    return not number.isdecimal() or 70000 <= int(number) <= 99999
+    ''' Check for made-up or temporary numbers given to objects that aren't identified '''
+    if not number.isdecimal():
+        return True
+    # The official catalog went from 69999 to 100000, and 270000 to 339999 are for unidentified objects
+    return 70000 <= int(number) <= 99999 or 270000 <= int(number) <= 339999
 
 
 def friendly_position(alt, az):
@@ -466,6 +468,7 @@ class SatDataViz(object):
                 'name': source['name'],
                 'color': source['color'],
                 'count': len(sats),
+                'show': source.get('show', 'yes').lower() not in ('no', 'false', 'off', '0'),
             })
             for sat in sats:
                 # What to show for the satellite when this is its last visible source
@@ -737,20 +740,21 @@ class SatDataViz(object):
         labels_ax = fig.add_axes((0.595, 0.03, 0.12, 0.035), frameon=False)
         labels_check = CheckButtons(labels_ax, ['Show labels'], [True])
 
-        sources_height = 0.024 * len(self.sources)
+        sources_height = 0.021 * len(self.sources)
         sources_ax = fig.add_axes((0.6, 0.075, 0.18, sources_height), frameon=False)
         sources_ax.set_title('Data sources:', loc='left', fontsize='medium')
         sources_check = CheckButtons(
             sources_ax,
             ['{name} ({count})'.format(**source) for source in self.sources],
-            [True] * len(self.sources),
+            [source['show'] for source in self.sources],
             frame_props={'s': 90, 'facecolor': [source['color'] for source in self.sources], 'edgecolor': 'black'},
             check_props={'s': 45, 'facecolor': [contrasting_color(source['color']) for source in self.sources]})
 
-        def onsources(_):
+        def onsources(_=None):
             shown = zip(self.sources, sources_check.get_status())
             self.show_sources({source['num'] for source, checked in shown if checked})
         sources_check.on_clicked(onsources)
+        onsources()  # Some sources can start out hidden
 
         sites_ax = fig.add_axes((0.8, 0.02, 0.12, 0.09), frameon=False)
         sites_ax.set_title('Open satellites in:', loc='left', fontsize='medium')
@@ -912,12 +916,11 @@ class SatDataViz(object):
                 satdata['number'], satdata['designator'], *position,
                 friendly_age(self.home.date - satdata['body']._epoch)))
         self.list_sats = list(noted_sats)
-        self.list_text = ax.annotate(
-            '\n'.join(notes),
-            xy=(0.0, 0.0),  # theta, radius
-            xytext=(math.pi / 2.0, 1.15),    # fraction, fraction
+        self.list_text = ax.text(
+            0.585, 0.87, '\n'.join(notes),
+            transform=ax.figure.transFigure,
             horizontalalignment='left',
-            verticalalignment='center',
+            verticalalignment='top',
             family='monospace',
             fontsize=8,
         )

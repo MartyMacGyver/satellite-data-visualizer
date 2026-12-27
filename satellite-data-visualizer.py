@@ -39,12 +39,14 @@ import json
 import math
 import os
 import os.path
+import re
 import sys
 import threading
 import time
 import urllib.error
 import urllib.parse
 import warnings
+import webbrowser
 import zipfile
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -56,10 +58,15 @@ import matplotlib.pyplot
 import numpy as np
 from configobj import ConfigObj
 from matplotlib.markers import MarkerStyle
-from matplotlib.widgets import CheckButtons, TextBox
+from matplotlib.widgets import CheckButtons, RadioButtons, TextBox
 
 GEOCODING_URL = 'https://geocoding-api.open-meteo.com/v1/search'
 GEOCODING_TIMEOUT_S = 15
+SATELLITE_SITES = {
+    'N2YO': 'https://www.n2yo.com/?s={}',
+    'Heavens-Above': 'https://www.heavens-above.com/satinfo.aspx?satid={}',
+    'Satcat.com': 'https://www.satcat.com/sats/{}',
+}
 # CelesTrak checks for new data every 2 hours, refuses repeat downloads in between,
 # and firewalls clients that accumulate too many errors
 CACHE_MAX_AGE_S = 2 * 60 * 60
@@ -85,7 +92,17 @@ def sanitize_filename(name):
 
 def format_catalog_number(number):
     ''' Normalize so the same object matches across TLE and GP sources '''
-    return number.strip().zfill(5)
+    number = number.strip().upper()
+    # TLEs can use "Alpha-5" for 6-digit numbers, e.g., A0663 is 100663 (I and O aren't used)
+    if re.fullmatch('[A-HJ-NP-Z][0-9]{4}', number):
+        number = str('ABCDEFGHJKLMNPQRSTUVWXYZ'.index(number[0]) + 10) + number[1:]
+    return number.zfill(5)
+
+
+def is_placeholder_number(number):
+    ''' Check for numbers that observers make up for objects they can't identify '''
+    # The official catalog went from 69999 to 100000
+    return not number.isdecimal() or 70000 <= int(number) <= 99999
 
 
 def friendly_position(alt, az):
@@ -302,6 +319,10 @@ class SatDataViz(object):
         self.click_wait_s = 0.10
         self.data_dir = "tledata"
         self.savedsats = []
+        self.search_box: Any = None
+        self.site_buttons: Any = None
+        self.list_text = None  # The tracking list as last drawn, and the satellites in it
+        self.list_sats = []
         self.curr_time = 0.0
         self.curr_date = datetime.now(timezone.utc)
         self.home = ephem.Observer()
@@ -576,7 +597,7 @@ class SatDataViz(object):
         number = format_catalog_number(text)
         exact = [s for s in self.savedsats
                  if text in (s['name'].casefold(), s['designator'].casefold())
-                 or number == s['number'].casefold()]
+                 or number == s['number']]
         return exact or [s for s in self.savedsats if text in s['name'].casefold()]
 
     def suggest_sats(self, text):
@@ -669,6 +690,7 @@ class SatDataViz(object):
                     del picked_sats[:]
             update_lock.release()
         fig.canvas.mpl_connect('button_press_event', onclick)
+        fig.canvas.mpl_connect('button_press_event', self.open_clicked_sat)
 
         def track_sats(sats):
             with update_lock:
@@ -682,6 +704,10 @@ class SatDataViz(object):
 
         labels_ax = fig.add_axes((0.595, 0.03, 0.12, 0.035), frameon=False)
         labels_check = CheckButtons(labels_ax, ['Show labels'], [True])
+
+        sites_ax = fig.add_axes((0.8, 0.02, 0.12, 0.09), frameon=False)
+        sites_ax.set_title('Open satellites in:', loc='left', fontsize='medium')
+        self.site_buttons = RadioButtons(sites_ax, list(SATELLITE_SITES))
 
         while True:
             if close_event.is_set():
@@ -794,10 +820,31 @@ class SatDataViz(object):
                 zorder=4,
             )
 
+    def open_clicked_sat(self, event):
+        ''' Open a web page about the satellite clicked in the tracking list '''
+        # The plot and search box are axes, but the list is outside of them
+        if event.button != 1 or event.inaxes or not self.list_text or not self.list_sats:
+            return
+        bbox = self.list_text.get_window_extent()
+        if not bbox.contains(event.x, event.y):
+            return
+        lines = self.list_text.get_text().count('\n') + 1
+        line = int((bbox.y1 - event.y) / bbox.height * lines)
+        row = line - (lines - len(self.list_sats))  # Skip the headings
+        if 0 <= row < len(self.list_sats):
+            sat = self.list_sats[row]
+            if is_placeholder_number(sat['number']):
+                self.search_box.status.set_text(
+                    'No web page: {} is a placeholder number'.format(sat['number']))
+            else:
+                url = SATELLITE_SITES[self.site_buttons.value_selected]
+                webbrowser.open(url.format(int(sat['number'])))
+
     def notate_sat_data(self, ax, noted_sats):
         row = '{:<3.3} {:<25.25} {:<10} {:<9.9} {:<11.11} {:>6} {:>6} {:>6} {:>6} {:>5}'
         notes = ['Tracking list:', '']
         if noted_sats:
+            notes[0] = 'Tracking list (click a row to open it in {}):'.format(self.site_buttons.value_selected)
             notes.append(row.format('Src', 'Name', 'Look', 'Number', 'Designator', 'Alt', 'Az', 'RA', 'Dec', 'Age'))
         else:
             notes.append('(none)')
@@ -815,7 +862,8 @@ class SatDataViz(object):
                 satdata['source_num'], satdata['name'], look,
                 satdata['number'], satdata['designator'], *position,
                 friendly_age(self.home.date - satdata['body']._epoch)))
-        ax.annotate(
+        self.list_sats = list(noted_sats)
+        self.list_text = ax.annotate(
             '\n'.join(notes),
             xy=(0.0, 0.0),  # theta, radius
             xytext=(math.pi / 2.0, 1.15),    # fraction, fraction
